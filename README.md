@@ -177,7 +177,7 @@ All configuration is done via the **web UI** at `http://your-server:7979/setting
 | Hardware video decoding | on | Use the machine's video decoder for scans when it has one (much faster on 4K HEVC); a file it cannot decode falls back to software |
 | Per-Label Thresholds | blank | Optional per-label NudeNet threshold (NudeNet Detection section). A blank label uses the Confidence Threshold. Stored in `label_thresholds` |
 | Seek before / Seek after | 3000 ms each | Fallback skipping only: how far a segment is widened before its start and after its end (`pre_buffer_ms`, `post_buffer_ms`), so the flagged content is never briefly shown and the filter does not re-trigger on the tail. Streams the front door edits are cut at the exact segment edges |
-| Profanity Wordlist | built-in | JSON array of words the subtitle scanner mutes. Empty uses the bundled list |
+| Profanity Wordlist | built-in | JSON object mapping each word or phrase the subtitle scanner mutes to a severity (`{"word": "high\|medium\|low\|minimal"}`). The older JSON array is still accepted (every word high). Empty uses the bundled list |
 | Skip Event Retention | 90 days | How long skip history is kept before being pruned at startup |
 | Scan Window | 23:00–06:00 | Time window when background scanning runs; *Scan now* on a single title ignores it, *Scan now* on several titles, a show or a library waits for it |
 | Library Exclusions | none | Libraries that are not scanned or synced |
@@ -251,14 +251,18 @@ for nudity:
 | Detected | Severity | Skipped at level |
 |---|---|---|
 | Exposed genitalia, exposed female breast | high | 1, 2, 3, 4 |
-| Exposed buttocks, anus, belly | medium | 2, 3, 4 |
-| Covered genitalia, covered female breast | low | 3, 4 |
+| Exposed buttocks, anus | medium | 2, 3, 4 |
+| Exposed belly, covered genitalia, covered female breast | low | 3, 4 |
 | Everything else: other covered parts, feet, armpits, faces, male chest | minimal | 4 |
 
 Imported skip files use MovieContentFilter's low, medium and high, which keep their order.
 
-A segment with several labels takes the highest. Covered labels are not scanned by default; enable
-them under Detector Labels if level 3 should skip them. Imported segments keep the severity their
+A segment with several labels takes the highest. By default the scanner looks for the exposed
+labels plus exposed belly, covered breast, covered genitalia, covered buttocks and exposed male
+chest, so levels 3 and 4 have something to skip; feet, armpits and faces stay off (too many false
+positives) and can be enabled under Detector Labels. The defaults apply to new installs only: an
+install that already saved its Detector Labels keeps them. **Titles already scanned do not pick up
+newly enabled labels until they are rescanned** (Settings → *Rescan Titles*). Imported segments keep the severity their
 author set. If the detector names the wrong thing, use the tag button on a segment to correct its
 labels: the severity follows, the correction is kept as feedback next to the detector's original
 labels, and a rescan of the same window keeps it.
@@ -295,7 +299,24 @@ Cleanplex imports skip files but never exports segments, so its detections and s
 
 Subtitles are scanned against a configurable wordlist and matching lines become **muted** segments —
 no frames, no inference, seconds per title. Matching uses word boundaries with suffix handling, so
-"shitting" is caught while "classic" is not.
+"shitting" is caught while "classic" is not. Entries may be phrases ("oh my god"), matched across
+any run of spaces or line breaks.
+
+Each entry carries a severity, and the segment takes the highest severity among the entries its
+line matched, so the viewer's level for the *language* category decides what is muted:
+
+| Severity | Muted at level | Bundled entries |
+|---|---|---|
+| high | 1, 2, 3, 4 | fuck, motherfucker, shit, bullshit, cunt |
+| medium | 2, 3, 4 | the other crude words and slurs, crap, and taking the Lord's name in vain ("goddamn", "god damn", "oh my god", "jesus christ", "for christ's sake", "christ almighty", "jesus h christ") |
+| low | 3, 4 | damn, hell |
+| minimal | 4 | sucks, freaking, frickin, idiot, stupid, shut up, dang, heck, darn, gosh |
+
+"God", "Jesus", "Christ" and "Lord" are never listed on their own, only as exclamations, so a
+prayer or a line such as "the Lord is my shepherd" is not muted. Set `profanity_wordlist` to a
+JSON object (`{"word": "high"}`) to replace the bundled list; a JSON array of words still works and
+treats every word as high. Titles already scanned keep their old language segments until they are
+rescanned.
 
 Because the timings come from one audio track, these segments are tagged with that track's language
 and only fire when it is the one playing; a dubbed track is left alone rather than muted in the
