@@ -7,7 +7,9 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from cleanplex import database as db
+from cleanplex import filter_engine
 from cleanplex import subtitle_scanner as ss
+from cleanplex.importers._common import SEVERITY_RANK
 
 SRT = """1
 00:00:10,000 --> 00:00:12,000
@@ -139,10 +141,41 @@ async def test_wordlist_defaults_when_unset(setup_db):
     assert await ss.load_wordlist() == ss.DEFAULT_WORDLIST
 
 
-async def test_configured_wordlist_replaces_the_default(setup_db):
-    await db.set_setting("profanity_wordlist", '["flibbertigibbet"]')
+async def test_old_array_wordlist_still_loads_with_every_word_high(setup_db):
+    await db.set_setting("profanity_wordlist", '["flibbertigibbet", "darn"]')
 
-    assert await ss.load_wordlist() == ["flibbertigibbet"]
+    assert await ss.load_wordlist() == {"flibbertigibbet": "high", "darn": "high"}
+
+
+async def test_old_array_wordlist_mutes_at_every_level(setup_db, tmp_path):
+    """An install that saved the old array format keeps its words muted at level 1."""
+    await db.set_setting("profanity_wordlist", '["darn"]')
+    media = tmp_path / "movie.mkv"
+    media.write_text("x", encoding="utf-8")
+    (tmp_path / "movie.srt").write_text(_cue("Well, darn."), encoding="utf-8")
+
+    await ss.scan_title("guid-old", "Old", str(media))
+
+    stored = await db.get_segments_for_guid("guid-old")
+    assert [seg["severity"] for seg in stored] == ["high"]
+
+
+async def test_object_wordlist_carries_each_words_severity(setup_db):
+    await db.set_setting("profanity_wordlist", '{"Flibbertigibbet": "Low", "oh my word": "minimal"}')
+
+    assert await ss.load_wordlist() == {"Flibbertigibbet": "low", "oh my word": "minimal"}
+
+
+async def test_unknown_severity_in_the_wordlist_falls_back_to_high(setup_db):
+    await db.set_setting("profanity_wordlist", '{"flibbertigibbet": "spicy"}')
+
+    assert await ss.load_wordlist() == {"flibbertigibbet": "high"}
+
+
+async def test_empty_wordlist_setting_uses_the_default(setup_db):
+    await db.set_setting("profanity_wordlist", "{}")
+
+    assert await ss.load_wordlist() == ss.DEFAULT_WORDLIST
 
 
 async def test_invalid_wordlist_json_falls_back_to_default(setup_db):
@@ -185,3 +218,157 @@ async def test_scan_title_falls_back_to_the_embedded_track(setup_db, tmp_path):
         count = await ss.scan_title("guid-embed", "Embedded", str(media))
 
     assert count == 1
+
+
+# ── Severity tiers ─────────────────────────────────────────────────────────────
+
+def _cue(text: str, start: str = "00:00:01,000", end: str = "00:00:02,000") -> str:
+    return f"{start} --> {end}\n{text}\n"
+
+
+def _default_hits(text: str) -> list[dict]:
+    return ss.find_hits(ss.parse_subtitles(text), ss.build_pattern(ss.DEFAULT_WORDLIST), ss.DEFAULT_WORDLIST)
+
+
+def _severity(line: str) -> str | None:
+    hits = _default_hits(_cue(line))
+    assert len(hits) <= 1
+    return hits[0]["severity"] if hits else None
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("What the fuck?", "high"),
+    ("That's bullshit.", "high"),
+    ("You son of a bitch.", "medium"),
+    ("This is crap.", "medium"),
+    ("Goddamn it.", "medium"),
+    ("Damn it.", "low"),
+    ("Go to hell.", "low"),
+    ("Oh, shut up.", "minimal"),
+    ("That's so stupid.", "minimal"),
+    ("Oh my gosh.", "minimal"),
+    ("A perfectly clean line.", None),
+])
+def test_default_words_get_their_tier(line, expected):
+    assert _severity(line) == expected
+
+
+def test_old_default_words_are_all_still_listed():
+    old_defaults = {
+        "arse", "arsehole", "ass", "asshole", "bastard", "bitch", "bollocks", "bullshit",
+        "cock", "cunt", "damn", "dick", "dickhead", "dyke", "fag", "faggot", "fuck",
+        "goddamn", "jackass", "jerkoff", "motherfucker", "nigga", "nigger", "piss", "prick",
+        "pussy", "retard", "shit", "slut", "twat", "wanker", "whore",
+    }
+    assert old_defaults <= set(ss.DEFAULT_WORDLIST)
+    assert set(ss.DEFAULT_WORDLIST.values()) <= set(SEVERITY_RANK)
+
+
+def test_segment_takes_the_word_severity_from_the_wordlist():
+    words = {"flibbertigibbet": "low"}
+    hits = ss.find_hits(ss.parse_subtitles(_cue("You flibbertigibbet!")), ss.build_pattern(words), words)
+
+    assert hits[0]["severity"] == "low"
+    assert hits[0]["labels"] == "flibbertigibbet"
+
+
+def test_cue_with_several_entries_takes_the_highest_severity():
+    hits = _default_hits(_cue("Damn, that stupid shit."))
+
+    assert len(hits) == 1
+    assert hits[0]["severity"] == "high"
+    assert set(hits[0]["labels"].split(",")) == {"damn", "stupid", "shit"}
+
+
+def test_without_severities_every_hit_is_high():
+    hits = ss.find_hits(ss.parse_subtitles(_cue("Darn it.")), ss.build_pattern(["darn"]))
+
+    assert hits[0]["severity"] == "high"
+
+
+def test_nearby_hits_of_different_severity_stay_separate():
+    text = (
+        _cue("Damn.", "00:00:10,000", "00:00:10,500") + "\n"
+        + _cue("Fuck.", "00:00:11,000", "00:00:11,500")
+    )
+    hits = _default_hits(text)
+
+    assert [(h["severity"], h["labels"]) for h in hits] == [("low", "damn"), ("high", "fuck")]
+
+
+def _muted_at(line: str) -> set[int]:
+    hits = _default_hits(_cue(line))
+    return {
+        level for level in range(5)
+        if any(filter_engine._is_filtered(h, {"language": {"level": level, "action": ""}}) for h in hits)
+    }
+
+
+# Light / Moderate / Strict / Family are levels 1 / 2 / 3 / 4.
+@pytest.mark.parametrize("line, muted_at", [
+    ("Fuck.", {1, 2, 3, 4}),
+    ("You bastard.", {2, 3, 4}),
+    ("Oh my God!", {2, 3, 4}),
+    ("Damn.", {3, 4}),
+    ("Shut up.", {4}),
+    ("Hello there.", set()),
+])
+def test_each_tier_is_muted_from_its_level_up(line, muted_at):
+    assert _muted_at(line) == muted_at
+
+
+# ── Phrases and reverent use ──────────────────────────────────────────────────
+
+@pytest.mark.parametrize("line", [
+    "Oh my God!",
+    "Oh   my\ngod, look at that.",
+    "Jesus Christ!",
+    "Jesus H Christ, what now?",
+    "For Christ's sake, stop.",
+    "For Christ\u2019s sake, stop.",
+    "For Christ sake, stop.",
+    "God-damn it.",
+    "God damn it.",
+    "Christ almighty.",
+])
+def test_lords_name_in_vain_is_muted_at_medium(line):
+    assert _severity(line) == "medium"
+
+
+@pytest.mark.parametrize("line", [
+    "In Jesus Christ's name we pray.",
+    "In Jesus Christ\u2019s name we pray.",
+    "God is good.",
+    "The Lord is my shepherd.",
+    "Thank God.",
+    "Jesus wept.",
+    "Christ is risen.",
+    "My God, my God, why hast thou forsaken me?",
+])
+def test_reverent_lines_are_not_muted(line):
+    assert _default_hits(_cue(line)) == []
+
+
+def test_phrase_matching_tolerates_whitespace_across_lines():
+    cues = ss.parse_subtitles("00:00:01,000 --> 00:00:02,000\nOh my\ngod.\n")
+    hits = ss.find_hits(cues, ss.build_pattern({"oh my god": "medium"}), {"oh my god": "medium"})
+
+    assert len(hits) == 1
+    assert hits[0]["labels"] == "oh my god"
+
+
+def test_longer_phrase_wins_over_a_shorter_one_it_contains():
+    words = {"jesus christ": "low", "jesus h christ": "medium"}
+    hits = ss.find_hits(ss.parse_subtitles(_cue("Jesus H Christ!")), ss.build_pattern(words), words)
+
+    assert hits[0]["severity"] == "medium"
+
+
+@pytest.mark.parametrize("line", ["Hello there.", "Danger ahead!", "A shell of a man.", "Prickly pear."])
+def test_innocent_words_that_start_with_a_listed_word_are_not_muted(line):
+    assert _default_hits(_cue(line)) == []
+
+
+@pytest.mark.parametrize("line", ["He was shitting himself.", "Crappy day.", "Fucking hell.", "Hells bells."])
+def test_suffixed_and_doubled_forms_are_still_matched(line):
+    assert _default_hits(_cue(line)) != []

@@ -20,6 +20,7 @@ from .logger import get_logger
 from . import database as db
 from . import events
 from .frame_extractor import _FFMPEG_BIN, _FFPROBE_BIN
+from .importers._common import SEVERITY_RANK
 
 logger = get_logger(__name__)
 
@@ -35,17 +36,40 @@ MERGE_GAP_MS = 1000
 # Sidecar subtitle extensions, most preferred first.
 _SIDECAR_SUFFIXES = (".srt", ".vtt")
 
-DEFAULT_WORDLIST = [
-    "arse", "arsehole", "ass", "asshole", "bastard", "bitch", "bollocks",
-    "bullshit", "cock", "cunt", "damn", "dick", "dickhead", "dyke", "fag",
-    "faggot", "fuck", "goddamn", "jackass", "jerkoff", "motherfucker", "nigga",
-    "nigger", "piss", "prick", "pussy", "retard", "shit", "slut", "twat",
-    "wanker", "whore",
-]
+# Word or phrase -> severity. The viewer's level for the language category decides what
+# is muted, by the same level math as every other category (high at level 1 and up,
+# medium 2, low 3, minimal 4 only). "God", "Jesus", "Christ" and "Lord" are never listed
+# alone: only exclamations are, so prayer and scripture are not muted.
+DEFAULT_WORDLIST: dict[str, str] = {
+    **dict.fromkeys(["fuck", "motherfucker", "shit", "bullshit", "cunt"], "high"),
+    **dict.fromkeys([
+        "arse", "arsehole", "ass", "asshole", "bastard", "bitch", "bollocks", "cock",
+        "crap", "dick", "dickhead", "dyke", "fag", "faggot", "jackass", "jerkoff", "nigga",
+        "nigger", "piss", "prick", "pussy", "retard", "slut", "twat", "wanker", "whore",
+        "goddamn", "god damn", "oh my god", "jesus christ", "for christ's sake",
+        "christ almighty", "jesus h christ",
+    ], "medium"),
+    **dict.fromkeys(["damn", "hell"], "low"),
+    **dict.fromkeys([
+        "sucks", "freaking", "frickin", "idiot", "stupid", "shut up", "dang", "heck",
+        "darn", "gosh",
+    ], "minimal"),
+}
 
-# Matches a listed word plus optional doubled consonant and common suffixes, so
-# "shitting" and "fucked" are caught while "class" is not mistaken for a stem.
-_SUFFIX_PATTERN = r"(?:[a-z])?(?:s|es|d|ed|ing|er|ers|y)?"
+# Matches a listed word plus an optional doubled final consonant and common suffixes, so
+# "shitting" and "fucked" are caught. Only the word's own last letter may double: any
+# letter used to be accepted, which turned "hell" into a match for "hello".
+_DOUBLED = "|".join(f"(?<={c}){c}" for c in "bcdfgklmnprstvz")
+_SUFFIX_PATTERN = rf"(?:{_DOUBLED})?(?:s|es|d|ed|ing|er|ers|y)?"
+
+# Whole words a suffixed entry would otherwise catch ("dang" + "er").
+_NOT_PROFANITY = frozenset({"danger", "dangers"})
+
+# Words of a phrase may be split by any run of spaces, line breaks or hyphens, an
+# apostrophe may be straight, curly or missing, and a possessive "'s" may be dropped
+# altogether ("for Christ sake").
+_SEPARATOR = r"[\s\-]+"
+_APOSTROPHE = "['’]?"
 
 _SRT_CUE_RE = re.compile(
     r"(\d{1,2}:\d{2}:\d{2}[.,]\d{1,3})\s*-+>\s*(\d{1,2}:\d{2}:\d{2}[.,]\d{1,3})\s*\n(.*?)(?=\n\s*\n|\Z)",
@@ -59,13 +83,46 @@ def _to_ms(value: str) -> int:
     return int(round((int(hours) * 3600 + int(minutes) * 60 + float(rest)) * 1000))
 
 
-def build_pattern(words: list[str]) -> re.Pattern:
-    """Compile a word-boundary regex for the given wordlist."""
-    escaped = [re.escape(w.strip().lower()) for w in words if w.strip()]
-    if not escaped:
+def _canonical(text: str) -> str:
+    """Lower-case *text* with separators collapsed and curly apostrophes straightened."""
+    return re.sub(r"[\s\-]+", " ", text.lower().replace("’", "'")).strip()
+
+
+def _is_phrase(entry: str) -> bool:
+    return re.search(r"[\s\-]", entry.strip()) is not None
+
+
+def _entry_regex(entry: str) -> str:
+    parts = []
+    for word in re.split(r"[\s\-]+", entry.strip().lower().replace("’", "'")):
+        if word.endswith("'s"):
+            parts.append(re.escape(word[:-2]).replace("'", _APOSTROPHE) + f"(?:{_APOSTROPHE}s)?")
+        else:
+            parts.append(re.escape(word).replace("'", _APOSTROPHE))
+    return _SEPARATOR.join(parts)
+
+
+def build_pattern(words) -> re.Pattern:
+    """Compile a word-boundary regex for the given words and phrases (a list or a dict's keys).
+
+    Single words take suffixes. Phrases match as written and never as a possessive, so
+    "Jesus Christ!" matches but "in Jesus Christ's name" does not.
+    """
+    entries = {w.strip().lower() for w in words if w and w.strip()}
+    if not entries:
         # An empty list must never compile to a pattern that matches everything.
         return re.compile(r"(?!x)x")
-    return re.compile(rf"\b({'|'.join(escaped)}){_SUFFIX_PATTERN}\b", re.IGNORECASE)
+    # Longest first: alternation takes the first branch that fits, and the longer entry
+    # ("jesus h christ" over "jesus christ") carries the more specific severity.
+    ordered = sorted(entries, key=lambda e: (-len(e), e))
+    phrases = [_entry_regex(e) for e in ordered if _is_phrase(e)]
+    singles = [_entry_regex(e) for e in ordered if not _is_phrase(e)]
+    branches = []
+    if phrases:
+        branches.append(rf"(?P<phrase>{'|'.join(phrases)})(?!['’]s\b)")
+    if singles:
+        branches.append(rf"(?P<word>{'|'.join(singles)}){_SUFFIX_PATTERN}")
+    return re.compile(rf"\b(?:{'|'.join(branches)})\b", re.IGNORECASE)
 
 
 def parse_subtitles(text: str) -> list[dict]:
@@ -83,34 +140,64 @@ def parse_subtitles(text: str) -> list[dict]:
     return cues
 
 
-def find_hits(cues: list[dict], pattern: re.Pattern) -> list[dict]:
-    """Return padded, merged language segments for cues containing listed words."""
+def find_hits(
+    cues: list[dict],
+    pattern: re.Pattern,
+    severities: dict[str, str] | None = None,
+) -> list[dict]:
+    """Return padded, merged language segments for cues containing listed words.
+
+    *severities* maps each entry to its severity; a cue takes the highest among the entries
+    it matched. Without it (or for an entry it lacks) every hit is high.
+    """
+    # One regex per entry, longest first, to tell which entry a match came from: phrases
+    # match loosely (separators, apostrophes), so the matched text is not a dict key.
+    entries = [
+        (re.compile(_entry_regex(k), re.IGNORECASE), v)
+        for k, v in sorted((severities or {}).items(), key=lambda kv: -len(kv[0]))
+        if k and k.strip()
+    ]
     hits = []
     for cue in cues:
-        match = pattern.search(cue["text"])
-        if not match:
+        found: list[str] = []
+        severity = None
+        for match in pattern.finditer(cue["text"]):
+            word = _canonical(match.group(0))
+            if word in _NOT_PROFANITY:
+                continue
+            stem = next(g for g in match.groupdict().values() if g)
+            entry_severity = next((sev for rx, sev in entries if rx.fullmatch(stem)), "high")
+            if severity is None or SEVERITY_RANK[entry_severity] > SEVERITY_RANK[severity]:
+                severity = entry_severity
+            if word not in found:
+                found.append(word)
+        if not found:
             continue
         hits.append({
             "start_ms": max(0, cue["start_ms"] - PAD_MS),
             "end_ms": cue["end_ms"] + PAD_MS,
             "category": "language",
-            "severity": "high",
+            "severity": severity,
             "action": "mute",
             "channel": "audio",
-            "labels": match.group(0).lower(),
+            "labels": ",".join(found),
             "confidence": 1.0,
         })
 
+    # Merge only hits of the same severity: a mild word next to a strong one stays its own
+    # segment, or a viewer whose level allows the mild word would hear it muted anyway.
     merged: list[dict] = []
+    last: dict[str, dict] = {}
     for hit in sorted(hits, key=lambda h: h["start_ms"]):
-        if merged and hit["start_ms"] - merged[-1]["end_ms"] <= MERGE_GAP_MS:
-            merged[-1]["end_ms"] = max(merged[-1]["end_ms"], hit["end_ms"])
+        prev = last.get(hit["severity"])
+        if prev is not None and hit["start_ms"] - prev["end_ms"] <= MERGE_GAP_MS:
+            prev["end_ms"] = max(prev["end_ms"], hit["end_ms"])
             # Keep every matched word so the segment explains itself in the UI.
-            existing = merged[-1]["labels"].split(",")
-            if hit["labels"] not in existing:
-                merged[-1]["labels"] = ",".join(existing + [hit["labels"]])
+            existing = prev["labels"].split(",")
+            prev["labels"] = ",".join(existing + [w for w in hit["labels"].split(",") if w not in existing])
         else:
             merged.append(hit)
+            last[hit["severity"]] = hit
     return merged
 
 
@@ -169,17 +256,32 @@ async def extract_embedded_subtitle(file_path: str, language: str = "eng") -> st
     return srt_out.decode("utf-8", errors="replace")
 
 
-async def load_wordlist() -> list[str]:
-    """Return the configured profanity wordlist, falling back to the default."""
+async def load_wordlist() -> dict[str, str]:
+    """Return the configured wordlist as {word: severity}, falling back to the default.
+
+    The setting is a JSON object {"word": "high|medium|low|minimal"}. The older JSON array
+    is still accepted with every entry high, which is how it was filtered before tiers.
+    """
     raw = await db.get_setting("profanity_wordlist", "")
     if raw:
         try:
             parsed = json.loads(raw)
-            if isinstance(parsed, list) and parsed:
-                return [str(w) for w in parsed]
         except json.JSONDecodeError:
             logger.warning("profanity_wordlist is not valid JSON — using the default list")
-    return DEFAULT_WORDLIST
+            parsed = None
+        if isinstance(parsed, list) and parsed:
+            return {str(w): "high" for w in parsed}
+        if isinstance(parsed, dict) and parsed:
+            wordlist = {}
+            for word, severity in parsed.items():
+                severity = str(severity).strip().lower()
+                if severity not in SEVERITY_RANK:
+                    # Fail strict: an unknown severity mutes at every level, as before tiers.
+                    logger.warning("profanity_wordlist: %r has unknown severity %r — using high", word, severity)
+                    severity = "high"
+                wordlist[str(word)] = severity
+            return wordlist
+    return dict(DEFAULT_WORDLIST)
 
 
 async def scan_title(
@@ -200,8 +302,8 @@ async def scan_title(
         logger.info("No subtitles available for '%s' — nothing to scan", title)
         return 0
 
-    pattern = build_pattern(await load_wordlist())
-    segments = find_hits(parse_subtitles(text), pattern)
+    wordlist = await load_wordlist()
+    segments = find_hits(parse_subtitles(text), build_pattern(wordlist), wordlist)
     # Stamp the track these timings came from: they do not hold for a dub.
     for seg in segments:
         seg["language"] = language
