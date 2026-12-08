@@ -49,6 +49,11 @@ class Config:
         "MALE_GENITALIA_EXPOSED",
         "ANUS_EXPOSED",
         "BUTTOCKS_EXPOSED",
+        "BELLY_EXPOSED",
+        "FEMALE_BREAST_COVERED",
+        "FEMALE_GENITALIA_COVERED",
+        "BUTTOCKS_COVERED",
+        "MALE_BREAST_EXPOSED",
     ])
     scan_window_start: time = field(default_factory=lambda: time(23, 0))
     scan_window_end: time = field(default_factory=lambda: time(6, 0))

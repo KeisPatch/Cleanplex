@@ -93,7 +93,7 @@ const DEFAULT: Settings = {
   log_level: 'INFO',
   excluded_library_ids: '[]',
   scan_ratings: '[]',
-  scan_labels: '["FEMALE_BREAST_EXPOSED","FEMALE_GENITALIA_EXPOSED","MALE_GENITALIA_EXPOSED","ANUS_EXPOSED","BUTTOCKS_EXPOSED"]',
+  scan_labels: '["FEMALE_BREAST_EXPOSED","FEMALE_GENITALIA_EXPOSED","MALE_GENITALIA_EXPOSED","ANUS_EXPOSED","BUTTOCKS_EXPOSED","BELLY_EXPOSED","FEMALE_BREAST_COVERED","FEMALE_GENITALIA_COVERED","BUTTOCKS_COVERED","MALE_BREAST_EXPOSED"]',
   siglip_enabled: '0',
   siglip_threshold: '0.3',
   siglip_min_hits: '2',

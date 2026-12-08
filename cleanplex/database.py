@@ -477,9 +477,16 @@ DEFAULT_SETTINGS = {
     "log_level": "INFO",
     "excluded_library_ids": "[]",
     "scan_ratings": "[]",  # empty = scan all ratings
-    "scan_labels": "[\"FEMALE_BREAST_EXPOSED\",\"FEMALE_GENITALIA_EXPOSED\",\"MALE_GENITALIA_EXPOSED\",\"ANUS_EXPOSED\",\"BUTTOCKS_EXPOSED\"]",
+    # Exposed labels for levels 1-2, plus belly, covered and male-breast labels so levels 3
+    # and 4 have something to skip. Feet, armpits and faces stay off: too many false positives.
+    "scan_labels": json.dumps([
+        "FEMALE_BREAST_EXPOSED", "FEMALE_GENITALIA_EXPOSED", "MALE_GENITALIA_EXPOSED",
+        "ANUS_EXPOSED", "BUTTOCKS_EXPOSED", "BELLY_EXPOSED", "FEMALE_BREAST_COVERED",
+        "FEMALE_GENITALIA_COVERED", "BUTTOCKS_COVERED", "MALE_BREAST_EXPOSED",
+    ], separators=(",", ":")),
     "nudenet_model": "320n",
-    # Empty means "use subtitle_scanner.DEFAULT_WORDLIST"; a JSON array overrides it.
+    # Empty means "use subtitle_scanner.DEFAULT_WORDLIST". A JSON object {"word": severity}
+    # overrides it; the older JSON array (every word high) is still accepted.
     "profanity_wordlist": "",
     "nudenet_model_path": "",
     # Segment library sharing settings
@@ -907,6 +914,24 @@ async def init_db() -> None:
                     )
             await conn.execute("UPDATE user_category_prefs SET level = 4 WHERE level = 3")
             await conn.execute("INSERT INTO settings(key, value) VALUES('severity_tiers_v2', '1')")
+
+        # BELLY_EXPOSED moved from medium to low. Re-derive only segments carrying that label,
+        # once, so other segments a user re-graded by hand are left alone.
+        belly = await (await conn.execute(
+            "SELECT 1 FROM settings WHERE key='belly_severity_low'"
+        )).fetchone()
+        if not belly:
+            for table in ("segments", "removed_segments"):
+                label_sets = await conn.execute_fetchall(
+                    f"SELECT DISTINCT labels FROM {table} WHERE source IN ('scanner','siglip','hayaa') "
+                    "AND labels LIKE '%BELLY_EXPOSED%'"
+                )
+                for row in label_sets:
+                    await conn.execute(
+                        f"UPDATE {table} SET severity=? WHERE source IN ('scanner','siglip','hayaa') AND labels=?",
+                        (severity_for_labels(row["labels"]), row["labels"]),
+                    )
+            await conn.execute("INSERT INTO settings(key, value) VALUES('belly_severity_low', '1')")
 
         for key, value in DEFAULT_SETTINGS.items():
             await conn.execute(

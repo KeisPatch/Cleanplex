@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from cleanplex import database as db
@@ -15,7 +17,7 @@ from cleanplex.importers._common import DETECTOR_LABELS, LABEL_SEVERITY, severit
     ("FEMALE_BREAST_EXPOSED", "high"),
     ("ANUS_EXPOSED", "medium"),
     ("BUTTOCKS_EXPOSED", "medium"),
-    ("BELLY_EXPOSED", "medium"),
+    ("BELLY_EXPOSED", "low"),
     ("FEMALE_BREAST_COVERED", "low"),
     ("BUTTOCKS_COVERED,FEMALE_GENITALIA_COVERED", "low"),
     ("FACE_FEMALE", "minimal"),
@@ -46,6 +48,7 @@ def _fires(labels: str, level: int) -> bool:
     ("MALE_BREAST_EXPOSED", {4}),
     ("FEET_EXPOSED", {4}),
     ("FEMALE_BREAST_COVERED", {3, 4}),
+    ("BELLY_EXPOSED", {3, 4}),
     ("BUTTOCKS_EXPOSED", {2, 3, 4}),
     ("ANUS_EXPOSED", {2, 3, 4}),
     ("FEMALE_BREAST_EXPOSED", {1, 2, 3, 4}),
@@ -62,6 +65,29 @@ def test_imported_severities_keep_their_order(severity, skipped_at):
     seg = {"category": "profanity", "severity": severity}
     assert {lvl for lvl in range(5)
             if filter_engine._is_filtered(seg, {"profanity": {"level": lvl, "action": ""}})} == skipped_at
+
+
+def test_bare_belly_is_left_alone_at_level_2_but_skipped_at_level_3():
+    assert not _fires("BELLY_EXPOSED", 2)
+    assert _fires("BELLY_EXPOSED", 3)
+    # Bare buttocks keep their place: level 2 still skips them.
+    assert _fires("BUTTOCKS_EXPOSED", 2)
+
+
+@pytest.mark.usefixtures("setup_db")
+async def test_default_scan_labels_give_levels_3_and_4_something_to_skip():
+    labels = set(json.loads(await db.get_setting("scan_labels", "[]")))
+
+    assert {"BELLY_EXPOSED", "FEMALE_BREAST_COVERED", "FEMALE_GENITALIA_COVERED",
+            "BUTTOCKS_COVERED", "MALE_BREAST_EXPOSED"} <= labels
+    assert {severity_for_labels(lbl) for lbl in labels} == {"high", "medium", "low", "minimal"}
+    # Prone to false positives: left for the user to opt into.
+    assert not labels & {"FEET_EXPOSED", "ARMPITS_EXPOSED", "FACE_FEMALE", "FACE_MALE"}
+
+
+def test_config_default_scan_labels_match_the_database_default():
+    from cleanplex.config import Config
+    assert Config().scan_labels == json.loads(db.DEFAULT_SETTINGS["scan_labels"])
 
 
 # ── migration ──────────────────────────────────────────────────────────────────
@@ -119,3 +145,31 @@ async def test_four_tier_migration_rederives_severity_and_keeps_everything_viewe
     await db.upsert_user_category_pref("ann", "nudity", 3)  # runs once: a later choice of 3 stays
     await db.init_db()
     assert (await db.get_user_category_prefs("ann"))["nudity"]["level"] == 3
+
+
+@pytest.mark.usefixtures("setup_db")
+async def test_belly_migration_lowers_stored_belly_segments_once():
+    await db.upsert_scan_job(plex_guid="g", title="T", file_path="/m.mkv", rating_key="1",
+                             library_id="l", library_title="L")
+    belly = await db.insert_segment("g", "T", 0, 1000, labels="BELLY_EXPOSED", severity="medium")
+    mixed = await db.insert_segment("g", "T", 2000, 3000, labels="BELLY_EXPOSED,BUTTOCKS_EXPOSED",
+                                    severity="medium")
+    hand_graded = await db.insert_segment("g", "T", 4000, 5000, labels="FEET_EXPOSED", severity="high")
+    imported = await db.insert_segment("g", "T", 6000, 7000, labels="BELLY_EXPOSED",
+                                       severity="high", source="skp")
+    async with db.get_connection() as conn:
+        await conn.execute("DELETE FROM settings WHERE key='belly_severity_low'")
+        await conn.commit()
+
+    await db.init_db()
+
+    assert (await db.get_segment_by_id(belly))["severity"] == "low"
+    assert (await db.get_segment_by_id(mixed))["severity"] == "medium"
+    assert (await db.get_segment_by_id(hand_graded))["severity"] == "high"
+    assert (await db.get_segment_by_id(imported))["severity"] == "high"
+
+    async with db.get_connection() as conn:
+        await conn.execute("UPDATE segments SET severity='high' WHERE id=?", (belly,))
+        await conn.commit()
+    await db.init_db()
+    assert (await db.get_segment_by_id(belly))["severity"] == "high"
