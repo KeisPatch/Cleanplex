@@ -36,6 +36,17 @@ MERGE_GAP_MS = 1000
 # Sidecar subtitle extensions, most preferred first.
 _SIDECAR_SUFFIXES = (".srt", ".vtt")
 
+# Hayaa scans English subtitles only: the wordlist is English, and another language's cue timings
+# would mute the wrong moments. Bazarr writes sidecars with Plex naming (Movie.en.srt, Movie.en.sdh.srt).
+_ENGLISH_TAGS = ("en", "eng", "english")
+_HEARING_TAGS = {"hi", "sdh", "cc"}
+# Embedded subtitle codecs that are pictures, not text: nothing to read without OCR.
+_IMAGE_CODECS = {"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle"}
+
+# subtitle_scan_state.status values.
+STATUS_SCANNED = "scanned"
+STATUS_AWAITING = "awaiting_subtitles"
+
 # Word or phrase -> severity. The viewer's level for the language category decides what
 # is muted, by the same level math as every other category (high at level 1 and up,
 # medium 2, low 3, minimal 4 only). "God", "Jesus", "Christ" and "Lord" are never listed
@@ -201,23 +212,78 @@ def find_hits(
     return merged
 
 
+def _sidecar_rank(media_stem: str, name: str) -> tuple[int, int] | None:
+    """Rank an English sidecar for the media (lower is better), or None if it isn't one.
+
+    en.srt > en.sdh/hi/cc.srt > eng/english (plain, then sdh/hi/cc) > plain Movie.srt; .srt before .vtt.
+    Forced subtitles only cover the foreign-language parts, so they never count.
+    """
+    lower = name.lower()
+    ext = next((e for e in _SIDECAR_SUFFIXES if lower.endswith(e)), None)
+    prefix = media_stem.lower() + "."
+    if ext is None or not lower.startswith(prefix):
+        return None
+    middle = lower[len(prefix):-len(ext)]
+    if not middle:
+        return (3, _SIDECAR_SUFFIXES.index(ext))
+    tags = middle.split(".")
+    if "forced" in tags:
+        return None
+    lang, rest = tags[0], tags[1:]
+    if lang not in _ENGLISH_TAGS or len(rest) > 1 or (rest and rest[0] not in _HEARING_TAGS):
+        return None
+    rank = (0 if not rest else 1) if lang == "en" else 2
+    # Within a rank: plain before sdh/hi/cc, then .srt before .vtt.
+    return (rank, (1 if rest else 0) * 10 + _SIDECAR_SUFFIXES.index(ext))
+
+
 def find_sidecar_subtitle(media_path: str) -> Path | None:
-    """Return a subtitle file sitting beside the media, if there is one."""
+    """Return the best English subtitle file beside the media (Plex/Bazarr naming), or None.
+
+    Matches Movie.en.srt, Movie.eng.srt, Movie.english.srt, their .hi/.sdh/.cc variants and plain
+    Movie.srt (and the same for .vtt), case-insensitively. Skips forced and other-language files.
+    """
     media = Path(media_path)
-    for suffix in _SIDECAR_SUFFIXES:
-        candidate = media.with_suffix(suffix)
-        if candidate.exists():
-            return candidate
-    return None
+    try:
+        entries = list(media.parent.iterdir())
+    except OSError:
+        return None
+    best = None
+    for entry in entries:
+        rank = _sidecar_rank(media.stem, entry.name)
+        if rank is None or not entry.is_file():
+            continue
+        if best is None or (rank, entry.name) < (best[0], best[1]):
+            best = (rank, entry.name, entry)
+    return best[2] if best else None
+
+
+def _is_english_text_track(stream: dict) -> bool:
+    tags = {str(k).lower(): str(v) for k, v in (stream.get("tags") or {}).items()}
+    if tags.get("language", "").strip().lower() not in _ENGLISH_TAGS:
+        return False
+    if str(stream.get("codec_name", "")).lower() in _IMAGE_CODECS:
+        return False
+    disposition = stream.get("disposition") or {}
+    if disposition.get("forced") or disposition.get("comment"):
+        return False
+    return "commentary" not in tags.get("title", "").lower()
 
 
 async def extract_embedded_subtitle(file_path: str, language: str = "eng") -> str | None:
-    """Pull the first matching embedded subtitle track out as SRT text."""
+    """Pull the first English text subtitle track out as SRT text, or None if there isn't one.
+
+    Only tracks tagged eng/en/english count; image tracks (PGS, DVD, DVB), forced and commentary
+    tracks are skipped, and another language is never used. `language` stays for callers and must be English.
+    """
+    if language.lower() not in _ENGLISH_TAGS:
+        logger.warning("Subtitle scanning is English only; ignoring requested language %r", language)
+        return None
     probe = await asyncio.create_subprocess_exec(
         _FFPROBE_BIN,
         "-loglevel", "error",
         "-select_streams", "s",
-        "-show_entries", "stream=index:stream_tags=language",
+        "-show_entries", "stream=index,codec_name:stream_tags=language,title:stream_disposition=forced,comment",
         "-of", "json",
         file_path,
         stdout=asyncio.subprocess.PIPE,
@@ -231,14 +297,11 @@ async def extract_embedded_subtitle(file_path: str, language: str = "eng") -> st
         streams = json.loads(out.decode("utf-8", errors="replace")).get("streams", [])
     except json.JSONDecodeError:
         return None
-    if not streams:
-        return None
 
-    # Prefer the requested language, but any subtitle track beats none.
-    chosen = next(
-        (i for i, s in enumerate(streams) if (s.get("tags") or {}).get("language") == language),
-        0,
-    )
+    # The position among subtitle streams is what -map 0:s:N takes.
+    chosen = next((i for i, st in enumerate(streams) if _is_english_text_track(st)), None)
+    if chosen is None:
+        return None
 
     proc = await asyncio.create_subprocess_exec(
         _FFMPEG_BIN,
@@ -291,22 +354,31 @@ async def scan_title(
     language: str = "eng",
     version_id: int | None = None,
 ) -> int:
-    """Scan one title's subtitles and store language segments. Returns the count."""
+    """Scan one title's English subtitles and store language segments. Returns the count.
+
+    Prefers an English sidecar (Bazarr), then an embedded English text track. With neither, the title is
+    marked awaiting subtitles (not scanned) so the library watcher scans it once an English .srt appears.
+    """
     sidecar = find_sidecar_subtitle(file_path)
     if sidecar is not None:
         text = sidecar.read_text(encoding="utf-8", errors="replace")
+        source, mtime = str(sidecar), _mtime(sidecar)
     else:
         text = await extract_embedded_subtitle(file_path, language)
+        source, mtime = "embedded", 0
 
     if not text:
-        logger.info("No subtitles available for '%s' — nothing to scan", title)
+        logger.info("No English subtitles for '%s' - awaiting subtitles; it will be scanned when an "
+                    "English .srt appears", title)
+        await db.set_subtitle_scan_state(plex_guid, version_id, title, file_path, STATUS_AWAITING)
         return 0
 
     wordlist = await load_wordlist()
     segments = find_hits(parse_subtitles(text), build_pattern(wordlist), wordlist)
     # Stamp the track these timings came from: they do not hold for a dub.
     for seg in segments:
-        seg["language"] = language
+        seg["language"] = "eng"
+    await db.set_subtitle_scan_state(plex_guid, version_id, title, file_path, STATUS_SCANNED, source, mtime)
     if not segments:
         logger.info("No listed words found in subtitles for '%s'", title)
         return 0
@@ -315,3 +387,37 @@ async def scan_title(
     events.publish("segments_changed", guid=plex_guid)
     logger.info("Found %d language segment(s) in '%s'", count, title)
     return count
+
+
+def _mtime(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+async def rescan_changed_subtitles() -> int:
+    """Rescan titles whose English sidecar appeared, changed, or replaced the source last scanned.
+
+    Covers titles awaiting subtitles (Bazarr has since downloaded an .en.srt) and titles scanned
+    before from another source or an older copy of the file. Returns how many were rescanned.
+    """
+    rescanned = 0
+    for state in await db.get_subtitle_scan_states():
+        sidecar = find_sidecar_subtitle(state["file_path"])
+        if sidecar is None:
+            continue
+        mtime = _mtime(sidecar)
+        if (state["status"] == STATUS_SCANNED and state["source"] == str(sidecar)
+                and int(state["source_mtime"] or 0) == mtime):
+            continue
+        version_id = state["version_id"] or None
+        title = state["title"] or ""
+        try:
+            await db.delete_subtitle_segments(state["plex_guid"], version_id)
+            await scan_title(state["plex_guid"], title, state["file_path"], version_id=version_id)
+            rescanned += 1
+            logger.info("Rescanned subtitles for '%s' from %s", title, sidecar.name)
+        except Exception as exc:  # one bad file must not stop the rest
+            logger.warning("Subtitle rescan failed for '%s': %s", title, exc)
+    return rescanned

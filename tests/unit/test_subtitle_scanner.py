@@ -372,3 +372,230 @@ def test_innocent_words_that_start_with_a_listed_word_are_not_muted(line):
 @pytest.mark.parametrize("line", ["He was shitting himself.", "Crappy day.", "Fucking hell.", "Hells bells."])
 def test_suffixed_and_doubled_forms_are_still_matched(line):
     assert _default_hits(_cue(line)) != []
+
+
+# ── English-only sources (sidecars from Bazarr, embedded English text tracks) ─────────────────────
+
+def _media(tmp_path, *sidecars: str):
+    media = tmp_path / "Movie (2020).mkv"
+    media.write_text("x", encoding="utf-8")
+    for name in sidecars:
+        (tmp_path / name).write_text(SRT, encoding="utf-8")
+    return media
+
+
+@pytest.mark.parametrize("name", [
+    "Movie (2020).en.srt",
+    "Movie (2020).eng.srt",
+    "Movie (2020).english.srt",
+    "Movie (2020).en.hi.srt",
+    "Movie (2020).en.sdh.srt",
+    "Movie (2020).en.cc.srt",
+    "Movie (2020).srt",
+    "Movie (2020).en.vtt",
+    "Movie (2020).vtt",
+    "MOVIE (2020).EN.SRT",
+    "Movie (2020).ENG.SDH.srt",
+])
+def test_each_english_sidecar_name_is_found(tmp_path, name):
+    media = _media(tmp_path, name)
+
+    assert ss.find_sidecar_subtitle(str(media)).name == name
+
+
+@pytest.mark.parametrize("name", [
+    "Movie (2020).en.forced.srt",
+    "Movie (2020).forced.en.srt",
+    "Movie (2020).eng.forced.srt",
+    "Movie (2020).fr.srt",
+    "Movie (2020).es.sdh.srt",
+    "Movie (2020).de.vtt",
+    "Movie (2020).en.ass",
+    "Other Movie.en.srt",
+])
+def test_forced_other_language_and_unrelated_sidecars_are_skipped(tmp_path, name):
+    media = _media(tmp_path, name)
+
+    assert ss.find_sidecar_subtitle(str(media)) is None
+
+
+@pytest.mark.parametrize("present, expected", [
+    (["Movie (2020).srt", "Movie (2020).eng.srt", "Movie (2020).en.sdh.srt", "Movie (2020).en.srt"],
+     "Movie (2020).en.srt"),
+    (["Movie (2020).srt", "Movie (2020).english.srt", "Movie (2020).en.hi.srt"], "Movie (2020).en.hi.srt"),
+    (["Movie (2020).srt", "Movie (2020).eng.srt"], "Movie (2020).eng.srt"),
+    (["Movie (2020).eng.sdh.srt", "Movie (2020).eng.srt"], "Movie (2020).eng.srt"),
+    (["Movie (2020).en.vtt", "Movie (2020).en.srt"], "Movie (2020).en.srt"),
+    (["Movie (2020).en.forced.srt", "Movie (2020).srt"], "Movie (2020).srt"),
+    (["Movie (2020).fr.srt", "Movie (2020).en.sdh.srt"], "Movie (2020).en.sdh.srt"),
+])
+def test_best_sidecar_wins(tmp_path, present, expected):
+    media = _media(tmp_path, *present)
+
+    assert ss.find_sidecar_subtitle(str(media)).name == expected
+
+
+class _Proc:
+    def __init__(self, out: bytes, returncode: int = 0):
+        self._out, self.returncode = out, returncode
+
+    async def communicate(self):
+        return self._out, b""
+
+
+def _fake_ffmpeg(streams: list[dict], srt: str = SRT):
+    """Stand-in for ffprobe/ffmpeg: ffprobe lists `streams`; ffmpeg returns `srt` and records the -map."""
+    import json as _json
+
+    calls: list[list[str]] = []
+
+    async def create(*args, **kwargs):
+        calls.append([str(a) for a in args])
+        if "-show_entries" in args:
+            return _Proc(_json.dumps({"streams": streams}).encode())
+        return _Proc(srt.encode())
+
+    return create, calls
+
+
+def _mapped(calls) -> str | None:
+    for c in calls:
+        if "-map" in c:
+            return c[c.index("-map") + 1]
+    return None
+
+
+async def test_embedded_uses_the_english_text_track(tmp_path):
+    create, calls = _fake_ffmpeg([
+        {"index": 2, "codec_name": "subrip", "tags": {"language": "fre"}},
+        {"index": 3, "codec_name": "subrip", "tags": {"language": "eng"}},
+    ])
+    with patch.object(ss.asyncio, "create_subprocess_exec", new=create):
+        text = await ss.extract_embedded_subtitle(str(tmp_path / "m.mkv"))
+
+    assert text == SRT
+    assert _mapped(calls) == "0:s:1"
+
+
+async def test_embedded_never_falls_back_to_another_language(tmp_path):
+    create, calls = _fake_ffmpeg([
+        {"index": 2, "codec_name": "subrip", "tags": {"language": "spa"}},
+        {"index": 3, "codec_name": "ass", "tags": {"language": "fre"}},
+        {"index": 4, "codec_name": "subrip", "tags": {}},
+    ])
+    with patch.object(ss.asyncio, "create_subprocess_exec", new=create):
+        assert await ss.extract_embedded_subtitle(str(tmp_path / "m.mkv")) is None
+
+    assert _mapped(calls) is None  # nothing was extracted
+
+
+@pytest.mark.parametrize("codec", ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle"])
+async def test_embedded_skips_image_tracks(tmp_path, codec):
+    create, calls = _fake_ffmpeg([
+        {"index": 2, "codec_name": codec, "tags": {"language": "eng"}},
+        {"index": 3, "codec_name": "subrip", "tags": {"language": "en"}},
+    ])
+    with patch.object(ss.asyncio, "create_subprocess_exec", new=create):
+        assert await ss.extract_embedded_subtitle(str(tmp_path / "m.mkv")) == SRT
+
+    assert _mapped(calls) == "0:s:1"
+
+
+async def test_embedded_with_only_an_english_pgs_track_returns_none(tmp_path):
+    create, _ = _fake_ffmpeg([{"index": 2, "codec_name": "hdmv_pgs_subtitle", "tags": {"language": "eng"}}])
+    with patch.object(ss.asyncio, "create_subprocess_exec", new=create):
+        assert await ss.extract_embedded_subtitle(str(tmp_path / "m.mkv")) is None
+
+
+async def test_embedded_skips_forced_and_commentary_tracks(tmp_path):
+    create, calls = _fake_ffmpeg([
+        {"index": 2, "codec_name": "subrip", "tags": {"language": "eng"}, "disposition": {"forced": 1}},
+        {"index": 3, "codec_name": "subrip", "tags": {"language": "eng", "title": "Director's Commentary"}},
+        {"index": 4, "codec_name": "subrip", "tags": {"language": "eng"}, "disposition": {"comment": 1}},
+        {"index": 5, "codec_name": "mov_text", "tags": {"language": "english", "title": "English SDH"}},
+    ])
+    with patch.object(ss.asyncio, "create_subprocess_exec", new=create):
+        assert await ss.extract_embedded_subtitle(str(tmp_path / "m.mkv")) == SRT
+
+    assert _mapped(calls) == "0:s:3"
+
+
+async def test_scan_ignores_a_non_english_sidecar_and_awaits_subtitles(setup_db, tmp_path):
+    media = _media(tmp_path, "Movie (2020).fr.srt")
+
+    with patch.object(ss, "extract_embedded_subtitle", new=AsyncMock(return_value=None)):
+        count = await ss.scan_title("guid-fr", "French Only", str(media))
+
+    assert count == 0
+    state = await db.get_subtitle_scan_state("guid-fr")
+    assert state["status"] == ss.STATUS_AWAITING
+
+
+async def test_scan_records_the_sidecar_it_used(setup_db, tmp_path):
+    media = _media(tmp_path, "Movie (2020).en.srt")
+
+    await ss.scan_title("guid-rec", "Recorded", str(media))
+
+    state = await db.get_subtitle_scan_state("guid-rec")
+    assert state["status"] == ss.STATUS_SCANNED
+    assert state["source"] == str(tmp_path / "Movie (2020).en.srt")
+    assert state["source_mtime"] > 0
+
+
+async def test_awaiting_title_is_scanned_when_an_english_srt_appears(setup_db, tmp_path):
+    media = _media(tmp_path)
+    with patch.object(ss, "extract_embedded_subtitle", new=AsyncMock(return_value=None)):
+        assert await ss.scan_title("guid-wait", "Waiting", str(media)) == 0
+        # Nothing new on disk yet: no rescan.
+        assert await ss.rescan_changed_subtitles() == 0
+
+        (tmp_path / "Movie (2020).en.srt").write_text(SRT, encoding="utf-8")
+        assert await ss.rescan_changed_subtitles() == 1
+
+    stored = await db.get_segments_for_guid("guid-wait")
+    assert len(stored) == 1 and stored[0]["source"] == "subtitles"
+    assert (await db.get_subtitle_scan_state("guid-wait"))["status"] == ss.STATUS_SCANNED
+    # Scanned and unchanged: left alone.
+    assert await ss.rescan_changed_subtitles() == 0
+
+
+async def test_changed_sidecar_is_rescanned_without_duplicates(setup_db, tmp_path):
+    import os
+
+    media = _media(tmp_path, "Movie (2020).en.srt")
+    await ss.scan_title("guid-chg", "Changed", str(media))
+    assert len(await db.get_segments_for_guid("guid-chg")) == 1
+
+    srt = tmp_path / "Movie (2020).en.srt"
+    srt.write_text(SRT + "\n4\n00:01:00,000 --> 00:01:01,000\nWhat the fuck.\n", encoding="utf-8")
+    st = srt.stat()
+    os.utime(srt, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+
+    assert await ss.rescan_changed_subtitles() == 1
+    assert len(await db.get_segments_for_guid("guid-chg")) == 2
+
+
+async def test_a_better_sidecar_replaces_the_embedded_scan(setup_db, tmp_path):
+    media = _media(tmp_path)
+    with patch.object(ss, "extract_embedded_subtitle", new=AsyncMock(return_value=SRT)):
+        await ss.scan_title("guid-emb", "Embedded First", str(media))
+    assert (await db.get_subtitle_scan_state("guid-emb"))["source"] == "embedded"
+
+    (tmp_path / "Movie (2020).en.srt").write_text(SRT, encoding="utf-8")
+    assert await ss.rescan_changed_subtitles() == 1
+
+    assert len(await db.get_segments_for_guid("guid-emb")) == 1
+    assert (await db.get_subtitle_scan_state("guid-emb"))["source"].endswith(".en.srt")
+
+
+async def test_rescan_keeps_segments_from_other_sources(setup_db, tmp_path):
+    media = _media(tmp_path)
+    with patch.object(ss, "extract_embedded_subtitle", new=AsyncMock(return_value=None)):
+        await ss.scan_title("guid-keep", "Keep", str(media))
+    await db.insert_segments_bulk("guid-keep", "Keep", [{"start_ms": 1, "end_ms": 2}], source="paste")
+
+    (tmp_path / "Movie (2020).en.srt").write_text(SRT, encoding="utf-8")
+    await ss.rescan_changed_subtitles()
+
+    sources = sorted(s["source"] for s in await db.get_segments_for_guid("guid-keep"))
+    assert sources == ["paste", "subtitles"]

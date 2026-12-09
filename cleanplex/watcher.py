@@ -359,3 +359,11 @@ async def library_watcher_loop(get_config_fn, get_client_fn) -> None:
 
         except Exception as exc:
             logger.warning("Library watcher error: %s", exc)
+
+        # Titles awaiting English subtitles get scanned once Bazarr's .en.srt appears, and a changed
+        # sidecar is scanned again. Its own try: a subtitle problem must not hide library errors.
+        try:
+            from . import subtitle_scanner
+            await subtitle_scanner.rescan_changed_subtitles()
+        except Exception as exc:
+            logger.warning("Subtitle rescan error: %s", exc)

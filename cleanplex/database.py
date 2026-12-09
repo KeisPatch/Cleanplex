@@ -405,6 +405,21 @@ CREATE TABLE IF NOT EXISTS cast_synced (
 CREATE INDEX IF NOT EXISTS idx_plex_markers_guid ON plex_markers(plex_guid);
 CREATE INDEX IF NOT EXISTS idx_plex_markers_rating_key ON plex_markers(rating_key);
 
+-- Subtitle scan state per title/version: which English subtitle source was scanned (a sidecar path and
+-- its mtime, or 'embedded'), or 'awaiting_subtitles' when there was no English source yet. The library
+-- watcher rescans when an English sidecar appears or changes.
+CREATE TABLE IF NOT EXISTS subtitle_scan_state (
+    plex_guid    TEXT    NOT NULL,
+    version_id   INTEGER NOT NULL DEFAULT 0,
+    title        TEXT    DEFAULT '',
+    file_path    TEXT    NOT NULL,
+    status       TEXT    NOT NULL,
+    source       TEXT    DEFAULT '',
+    source_mtime INTEGER DEFAULT 0,
+    updated_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (plex_guid, version_id)
+);
+
 CREATE TABLE IF NOT EXISTS plex_title_cache (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     library_id      TEXT    NOT NULL,
@@ -1968,6 +1983,58 @@ async def delete_segments_for_version(version_id: int) -> int:
         cursor = await conn.execute("DELETE FROM segments WHERE version_id=?", (version_id,))
         await conn.commit()
         return cursor.rowcount
+
+
+async def delete_subtitle_segments(plex_guid: str, version_id: int | None = None) -> int:
+    """Delete the subtitle-scan segments of a title (or one version of it), leaving every other source."""
+    async with get_connection() as conn:
+        if version_id:
+            cursor = await conn.execute(
+                "DELETE FROM segments WHERE plex_guid=? AND version_id=? AND source='subtitles'",
+                (plex_guid, version_id),
+            )
+        else:
+            cursor = await conn.execute(
+                "DELETE FROM segments WHERE plex_guid=? AND source='subtitles'", (plex_guid,)
+            )
+        await conn.commit()
+        return cursor.rowcount
+
+
+async def set_subtitle_scan_state(
+    plex_guid: str,
+    version_id: int | None,
+    title: str,
+    file_path: str,
+    status: str,
+    source: str = "",
+    source_mtime: int = 0,
+) -> None:
+    """Record what a subtitle scan used ('scanned') or that it found no English source ('awaiting_subtitles')."""
+    async with get_connection() as conn:
+        await conn.execute(
+            "INSERT INTO subtitle_scan_state(plex_guid, version_id, title, file_path, status, source, source_mtime, "
+            "updated_at) VALUES(?,?,?,?,?,?,?,CURRENT_TIMESTAMP) "
+            "ON CONFLICT(plex_guid, version_id) DO UPDATE SET title=excluded.title, file_path=excluded.file_path, "
+            "status=excluded.status, source=excluded.source, source_mtime=excluded.source_mtime, "
+            "updated_at=CURRENT_TIMESTAMP",
+            (plex_guid, version_id or 0, title, file_path, status, source, source_mtime),
+        )
+        await conn.commit()
+
+
+async def get_subtitle_scan_state(plex_guid: str, version_id: int | None = None) -> dict | None:
+    async with get_connection() as conn:
+        row = await (await conn.execute(
+            "SELECT * FROM subtitle_scan_state WHERE plex_guid=? AND version_id=?", (plex_guid, version_id or 0)
+        )).fetchone()
+        return dict(row) if row else None
+
+
+async def get_subtitle_scan_states() -> list[dict]:
+    async with get_connection() as conn:
+        rows = await (await conn.execute("SELECT * FROM subtitle_scan_state ORDER BY plex_guid, version_id")).fetchall()
+        return [dict(r) for r in rows]
 
 
 async def get_all_segments(limit: int = 200, offset: int = 0) -> list[dict]:
