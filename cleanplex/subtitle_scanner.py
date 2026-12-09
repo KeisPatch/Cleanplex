@@ -359,10 +359,12 @@ async def scan_title(
     Prefers an English sidecar (Bazarr), then an embedded English text track. With neither, the title is
     marked awaiting subtitles (not scanned) so the library watcher scans it once an English .srt appears.
     """
-    sidecar = find_sidecar_subtitle(file_path)
-    if sidecar is not None:
-        text = sidecar.read_text(encoding="utf-8", errors="replace")
-        source, mtime = str(sidecar), _mtime(sidecar)
+    # Folder listing and file reads run in a worker thread: on a network share they can take
+    # seconds, and the event loop also drives live playback skipping.
+    found = await asyncio.to_thread(_read_sidecar, file_path)
+    if found is not None:
+        sidecar, text, mtime = found
+        source = str(sidecar)
     else:
         text = await extract_embedded_subtitle(file_path, language)
         source, mtime = "embedded", 0
@@ -396,6 +398,27 @@ def _mtime(path: Path) -> int:
         return 0
 
 
+def _read_sidecar(media_path: str) -> tuple[Path, str, int] | None:
+    """Blocking: the best English sidecar's path, text and mtime; call via asyncio.to_thread."""
+    sidecar = find_sidecar_subtitle(media_path)
+    if sidecar is None:
+        return None
+    try:
+        text = sidecar.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return sidecar, text, _mtime(sidecar)
+
+
+def _locate_sidecars(media_paths: list[str]) -> list[tuple[Path, int] | None]:
+    """Blocking: each media file's best English sidecar and its mtime; call via asyncio.to_thread."""
+    located = []
+    for media_path in media_paths:
+        sidecar = find_sidecar_subtitle(media_path)
+        located.append((sidecar, _mtime(sidecar)) if sidecar is not None else None)
+    return located
+
+
 async def rescan_changed_subtitles() -> int:
     """Rescan titles whose English sidecar appeared, changed, or replaced the source last scanned.
 
@@ -403,11 +426,14 @@ async def rescan_changed_subtitles() -> int:
     before from another source or an older copy of the file. Returns how many were rescanned.
     """
     rescanned = 0
-    for state in await db.get_subtitle_scan_states():
-        sidecar = find_sidecar_subtitle(state["file_path"])
-        if sidecar is None:
+    states = await db.get_subtitle_scan_states()
+    # One folder listing per title, every library pass: off the event loop, which also runs
+    # live playback skipping, in a single worker-thread call for the whole list.
+    located = await asyncio.to_thread(_locate_sidecars, [st["file_path"] for st in states])
+    for state, found in zip(states, located):
+        if found is None:
             continue
-        mtime = _mtime(sidecar)
+        sidecar, mtime = found
         if (state["status"] == STATUS_SCANNED and state["source"] == str(sidecar)
                 and int(state["source_mtime"] or 0) == mtime):
             continue

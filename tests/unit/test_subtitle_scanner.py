@@ -599,3 +599,45 @@ async def test_rescan_keeps_segments_from_other_sources(setup_db, tmp_path):
 
     sources = sorted(s["source"] for s in await db.get_segments_for_guid("guid-keep"))
     assert sources == ["paste", "subtitles"]
+
+
+async def test_rescan_folder_checks_do_not_block_the_event_loop(setup_db, tmp_path):
+    """Slow folder listings (a network share) run in a worker thread, so live skipping keeps ticking."""
+    import asyncio
+    import threading
+    import time
+
+    for i in range(3):
+        folder = tmp_path / f"t{i}"
+        folder.mkdir()
+        media = _media(folder, "Movie (2020).en.srt") if i == 0 else _media(folder)
+        await db.set_subtitle_scan_state(f"guid-slow-{i}", None, f"Slow {i}", str(media), ss.STATUS_AWAITING)
+
+    real_find = ss.find_sidecar_subtitle
+    lookup_threads = set()
+
+    def slow_find(media_path):
+        lookup_threads.add(threading.get_ident())
+        time.sleep(0.3)  # 4 lookups (3 checks + 1 scan) would stall the loop ~1.2 s if run on it
+        return real_find(media_path)
+
+    gaps = []
+
+    async def heartbeat(stop):
+        last = time.monotonic()
+        while not stop.is_set():
+            await asyncio.sleep(0.01)
+            now = time.monotonic()
+            gaps.append(now - last)
+            last = now
+
+    stop = asyncio.Event()
+    beat = asyncio.create_task(heartbeat(stop))
+    with patch.object(ss, "find_sidecar_subtitle", side_effect=slow_find):
+        rescanned = await ss.rescan_changed_subtitles()
+    stop.set()
+    await beat
+
+    assert rescanned == 1
+    assert threading.get_ident() not in lookup_threads
+    assert max(gaps) < 0.25
