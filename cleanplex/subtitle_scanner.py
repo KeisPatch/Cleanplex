@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .logger import get_logger
 from . import database as db
-from . import events
+from . import events, plex_summary
 from .frame_extractor import _FFMPEG_BIN, _FFPROBE_BIN
 from .importers._common import SEVERITY_RANK
 
@@ -40,8 +40,12 @@ _SIDECAR_SUFFIXES = (".srt", ".vtt")
 # would mute the wrong moments. Bazarr writes sidecars with Plex naming (Movie.en.srt, Movie.en.sdh.srt).
 _ENGLISH_TAGS = ("en", "eng", "english")
 _HEARING_TAGS = {"hi", "sdh", "cc"}
-# Embedded subtitle codecs that are pictures, not text: nothing to read without OCR.
-_IMAGE_CODECS = {"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle"}
+# Embedded subtitle codecs ffmpeg can turn into SRT text. Anything else (PGS, VobSub, DVB, closed
+# captions) is a picture or needs OCR, so it is not read; a title with only those awaits a sidecar.
+_TEXT_CODECS = {"subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"}
+# Words in a track title that mark subtitles for the deaf and hard of hearing. SDH adds sound cues
+# ("[gunshot]") and speaker names but carries the same dialogue, so it is used only without a full track.
+_SDH_TITLE = re.compile(r"\b(sdh|cc|hoh|hearing[ -]?impaired|deaf)\b", re.IGNORECASE)
 
 # subtitle_scan_state.status values.
 STATUS_SCANNED = "scanned"
@@ -258,11 +262,15 @@ def find_sidecar_subtitle(media_path: str) -> Path | None:
     return best[2] if best else None
 
 
+def _track_tags(stream: dict) -> dict[str, str]:
+    return {str(k).lower(): str(v) for k, v in (stream.get("tags") or {}).items()}
+
+
 def _is_english_text_track(stream: dict) -> bool:
-    tags = {str(k).lower(): str(v) for k, v in (stream.get("tags") or {}).items()}
+    tags = _track_tags(stream)
     if tags.get("language", "").strip().lower() not in _ENGLISH_TAGS:
         return False
-    if str(stream.get("codec_name", "")).lower() in _IMAGE_CODECS:
+    if str(stream.get("codec_name", "")).lower() not in _TEXT_CODECS:
         return False
     disposition = stream.get("disposition") or {}
     if disposition.get("forced") or disposition.get("comment"):
@@ -270,11 +278,29 @@ def _is_english_text_track(stream: dict) -> bool:
     return "commentary" not in tags.get("title", "").lower()
 
 
-async def extract_embedded_subtitle(file_path: str, language: str = "eng") -> str | None:
-    """Pull the first English text subtitle track out as SRT text, or None if there isn't one.
+def _is_sdh_track(stream: dict) -> bool:
+    if (stream.get("disposition") or {}).get("hearing_impaired"):
+        return True
+    return bool(_SDH_TITLE.search(_track_tags(stream).get("title", "")))
 
-    Only tracks tagged eng/en/english count; image tracks (PGS, DVD, DVB), forced and commentary
-    tracks are skipped, and another language is never used. `language` stays for callers and must be English.
+
+def choose_embedded_track(streams: list[dict]) -> int | None:
+    """Pick the English text subtitle track to scan, as its position among subtitle streams (-map 0:s:N).
+
+    Full-text English beats SDH; within each, the first track wins. Forced, commentary, image (PGS)
+    and other-language tracks never count. None when no track qualifies.
+    """
+    candidates = [i for i, st in enumerate(streams) if _is_english_text_track(st)]
+    full = [i for i in candidates if not _is_sdh_track(streams[i])]
+    return (full or candidates or [None])[0]
+
+
+async def extract_embedded_subtitle(file_path: str, language: str = "eng") -> str | None:
+    """Pull the best English text subtitle track out as SRT text, or None if there isn't one.
+
+    Track choice is choose_embedded_track: full text before SDH; image tracks (PGS, DVD, DVB), forced
+    and commentary tracks are skipped, and another language is never used. `language` stays for
+    callers and must be English.
     """
     if language.lower() not in _ENGLISH_TAGS:
         logger.warning("Subtitle scanning is English only; ignoring requested language %r", language)
@@ -283,7 +309,8 @@ async def extract_embedded_subtitle(file_path: str, language: str = "eng") -> st
         _FFPROBE_BIN,
         "-loglevel", "error",
         "-select_streams", "s",
-        "-show_entries", "stream=index,codec_name:stream_tags=language,title:stream_disposition=forced,comment",
+        "-show_entries",
+        "stream=index,codec_name:stream_tags=language,title:stream_disposition=forced,comment,hearing_impaired",
         "-of", "json",
         file_path,
         stdout=asyncio.subprocess.PIPE,
@@ -299,7 +326,7 @@ async def extract_embedded_subtitle(file_path: str, language: str = "eng") -> st
         return None
 
     # The position among subtitle streams is what -map 0:s:N takes.
-    chosen = next((i for i, st in enumerate(streams) if _is_english_text_track(st)), None)
+    chosen = choose_embedded_track(streams)
     if chosen is None:
         return None
 
@@ -354,10 +381,13 @@ async def scan_title(
     language: str = "eng",
     version_id: int | None = None,
 ) -> int:
-    """Scan one title's English subtitles and store language segments. Returns the count.
+    """Scan one title's English subtitles and store language segments. Returns the count stored.
 
     Prefers an English sidecar (Bazarr), then an embedded English text track. With neither, the title is
-    marked awaiting subtitles (not scanned) so the library watcher scans it once an English .srt appears.
+    marked awaiting subtitles (not scanned) so the library watcher scans it once an English .srt appears,
+    and any language segments it already has are left as they are.
+    A scan replaces the version's earlier subtitle segments, except ones a user marked or relabeled
+    (db.replace_subtitle_segments), so running it again never duplicates. Other sources are untouched.
     """
     # Folder listing and file reads run in a worker thread: on a network share they can take
     # seconds, and the event loop also drives live playback skipping.
@@ -380,15 +410,68 @@ async def scan_title(
     # Stamp the track these timings came from: they do not hold for a dub.
     for seg in segments:
         seg["language"] = "eng"
+    count = await db.replace_subtitle_segments(plex_guid, title, segments, version_id=version_id)
     await db.set_subtitle_scan_state(plex_guid, version_id, title, file_path, STATUS_SCANNED, source, mtime)
+    events.publish("segments_changed", guid=plex_guid)
     if not segments:
         logger.info("No listed words found in subtitles for '%s'", title)
-        return 0
-
-    count = await db.insert_segments_bulk(plex_guid, title, segments, source="subtitles", version_id=version_id)
-    events.publish("segments_changed", guid=plex_guid)
-    logger.info("Found %d language segment(s) in '%s'", count, title)
+    else:
+        logger.info("Found %d language segment(s) in '%s'", count, title)
     return count
+
+
+# ── Language step after video scans ───────────────────────────────────────────
+# Video scans hand titles here instead of scanning subtitles themselves, so a slow embedded-track
+# extraction (ffmpeg reads the whole file) never holds a scan worker. One worker drains the queue
+# in order; a title queued again while waiting is scanned once. The worker exits when the queue
+# is empty and the next schedule_scan starts a new one: nothing here is bound to one event loop.
+_pending: dict[tuple[str, int], tuple[str, str]] = {}
+_worker: asyncio.Task | None = None
+
+
+def schedule_scan(plex_guid: str, title: str, file_path: str, version_id: int | None = None) -> None:
+    """Queue a title (version) for a subtitle scan in the background and return at once."""
+    global _worker
+    if not file_path:
+        return
+    _pending[(plex_guid, version_id or 0)] = (title, file_path)
+    # Safe without a lock: _drain checks _pending and finishes with no await in between, so a
+    # title added while the worker runs is always picked up, by it or by the task started here.
+    if _worker is None or _worker.done():
+        _worker = asyncio.get_running_loop().create_task(_drain(), name="subtitle-scan")
+
+
+async def _drain() -> None:
+    while _pending:
+        (plex_guid, vid), (title, file_path) = next(iter(_pending.items()))
+        del _pending[(plex_guid, vid)]
+        try:
+            if await scan_title(plex_guid, title, file_path, version_id=vid or None):
+                plex_summary.refresh_soon(plex_guid)
+        except Exception as exc:  # one unreadable file must not stop the queue
+            logger.warning("Subtitle scan failed for '%s': %s", title, exc)
+
+
+async def wait_until_idle() -> None:
+    """Return once every queued subtitle scan has run."""
+    while _worker is not None and not _worker.done():
+        await asyncio.wait({_worker})
+
+
+async def backfill_scanned_titles() -> int:
+    """Queue a subtitle scan for every finished version that never had one; return how many.
+
+    Titles scanned before the language step ran after each video scan have no language segments
+    (a full scan of Die Hard found none until its embedded track was scanned by hand). Run once at
+    startup: a version leaves the list as soon as its scan records a state, so later starts find
+    only titles that still need it.
+    """
+    versions = await db.get_versions_missing_subtitle_scan(limit=100_000)
+    for v in versions:
+        schedule_scan(v["plex_guid"], v["title"], v["file_path"], v["version_id"])
+    if versions:
+        logger.info("Queued %d already-scanned title version(s) for a subtitle scan", len(versions))
+    return len(versions)
 
 
 def _mtime(path: Path) -> int:
@@ -440,7 +523,6 @@ async def rescan_changed_subtitles() -> int:
         version_id = state["version_id"] or None
         title = state["title"] or ""
         try:
-            await db.delete_subtitle_segments(state["plex_guid"], version_id)
             await scan_title(state["plex_guid"], title, state["file_path"], version_id=version_id)
             rescanned += 1
             logger.info("Rescanned subtitles for '%s' from %s", title, sidecar.name)

@@ -318,6 +318,19 @@ JSON object (`{"word": "high"}`) to replace the bundled list; a JSON array of wo
 treats every word as high. Titles already scanned keep their old language segments until they are
 rescanned.
 
+Subtitles are scanned after every video scan, in the background, so the next video scan is not held up.
+The English source is chosen in this order:
+
+1. An English sidecar next to the file (`movie.en.srt`, `movie.eng.srt`, …; forced subtitles are skipped)
+2. An embedded English text track (SRT, ASS/SSA, mov_text, WebVTT). A full-text track is preferred
+   over SDH/CC; forced and commentary tracks are skipped
+3. Nothing: a title with only picture subtitles (PGS, VobSub) or none in English is marked
+   *awaiting subtitles*, and scanned as soon as an English `.srt` appears next to it (Bazarr, say)
+
+A rescan replaces only the language segments the subtitle scan made. Imported skip files, detector
+segments, and subtitle segments you marked as false positives or relabeled are kept. On start,
+titles scanned before this existed get their subtitle scan once.
+
 Because the timings come from one audio track, these segments are tagged with that track's language
 and only fire when it is the one playing; a dubbed track is left alone rather than muted in the
 wrong places.

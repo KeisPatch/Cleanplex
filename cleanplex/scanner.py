@@ -19,7 +19,7 @@ import httpx
 import cleanplex.plex_client as plex_mod
 
 from .frame_extractor import extract_frames_batch, extract_frames_window, get_duration_ms
-from . import events, plex_summary, segment_files, siglip_detector, verifier
+from . import events, plex_summary, segment_files, siglip_detector, subtitle_scanner, verifier
 from .segment_refine import REFINE_MAX_FRAMES, dense_hits  # noqa: F401 (REFINE_MAX_FRAMES is re-exported)
 from .logger import get_logger
 from . import database as db
@@ -1203,6 +1203,9 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
             part_time_offset_ms += part_duration_ms
 
         await db.update_scan_job_status(plex_guid, "done", progress=1.0, scan_version=SCAN_VERSION, version_id=vid)
+        # The language step: queued, not awaited, so this worker moves on to the next video at once.
+        # The scan above cleared the version's segments, subtitle ones included, so it always runs.
+        subtitle_scanner.schedule_scan(plex_guid, title, file_path, vid)
         if len(all_parts) == 1:
             # Hayaa names a file by its content key, which only the file can produce: compute it
             # now so the scan can still be shared if the file is deleted before a sync (#228, #233).

@@ -30,6 +30,7 @@ from .hayaa_verify import hayaa_verify_loop
 from .web.app import create_app
 from . import stream_proxy
 from .bg_jobs import recover_stale_jobs
+from . import subtitle_scanner
 
 DATA_DIR = Path(os.environ.get("CLEANPLEX_DATA", Path.home() / ".cleanplex"))
 logger = get_logger(__name__)
@@ -106,6 +107,13 @@ async def _amain() -> None:
         logger.info("Pruned %d skip event(s) past the retention window", pruned)
 
     logger.info("Cleanplex starting — data dir: %s%s", DATA_DIR, f" (niceness {nice})" if nice else "")
+
+    # One-time backfill: titles scanned before the language step ran after each video scan.
+    # Only queues them; the subtitle worker runs alongside everything else.
+    try:
+        await subtitle_scanner.backfill_scanned_titles()
+    except Exception as exc:
+        logger.warning("Subtitle backfill could not start: %s", exc)
 
     if config.is_configured():
         client = plex_mod.init_client(config.plex_url, config.plex_token)

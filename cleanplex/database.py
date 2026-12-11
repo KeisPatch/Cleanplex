@@ -1985,20 +1985,79 @@ async def delete_segments_for_version(version_id: int) -> int:
         return cursor.rowcount
 
 
-async def delete_subtitle_segments(plex_guid: str, version_id: int | None = None) -> int:
-    """Delete the subtitle-scan segments of a title (or one version of it), leaving every other source."""
+async def replace_subtitle_segments(
+    plex_guid: str,
+    title: str,
+    segments: list[dict],
+    version_id: int | None = None,
+) -> int:
+    """Replace a version's subtitle-scan segments with `segments`; return how many were inserted.
+
+    Only rows with source='subtitles' are replaced, and of those only the ones no user has touched:
+    a segment the user marked false positive (FP_MARKED) or relabeled (a segment_feedback row) is kept,
+    and a new segment overlapping a kept one is not inserted, so the user's verdict stands.
+    Other sources (scanner, imports, Hayaa) are never touched. version_id None means the title's
+    first version, as in insert_segments_bulk. One transaction: readers never see the title half-done.
+    """
     async with get_connection() as conn:
-        if version_id:
-            cursor = await conn.execute(
-                "DELETE FROM segments WHERE plex_guid=? AND version_id=? AND source='subtitles'",
-                (plex_guid, version_id),
-            )
-        else:
-            cursor = await conn.execute(
-                "DELETE FROM segments WHERE plex_guid=? AND source='subtitles'", (plex_guid,)
-            )
+        vid = version_id
+        if vid is None:
+            vrow = await (await conn.execute(
+                "SELECT id FROM title_versions WHERE plex_guid=? ORDER BY id LIMIT 1", (plex_guid,)
+            )).fetchone()
+            vid = int(vrow["id"]) if vrow else 0
+        touched = (
+            "(COALESCE(false_positive, 0) = ? OR id IN "
+            "(SELECT segment_id FROM segment_feedback WHERE segment_id IS NOT NULL))"
+        )
+        await conn.execute(
+            f"DELETE FROM segments WHERE plex_guid=? AND version_id=? AND source='subtitles' AND NOT {touched}",
+            (plex_guid, vid, FP_MARKED),
+        )
+        kept = await (await conn.execute(
+            f"SELECT start_ms, end_ms FROM segments WHERE plex_guid=? AND version_id=? AND source='subtitles' "
+            f"AND {touched}",
+            (plex_guid, vid, FP_MARKED),
+        )).fetchall()
+        # O(new x kept): a title has at most a few hundred cues and kept segments are rare.
+        fresh = [
+            s for s in segments
+            if not any(s["start_ms"] < k["end_ms"] and k["start_ms"] < s["end_ms"] for k in kept)
+        ]
+        await conn.executemany(
+            "INSERT INTO segments(plex_guid, version_id, title, start_ms, end_ms, confidence, "
+            "labels, category, severity, action, channel, language, source) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'subtitles')",
+            [
+                (plex_guid, vid, title, s["start_ms"], s["end_ms"], s.get("confidence", 1.0),
+                 s.get("labels", ""), s.get("category", "other"), s.get("severity", "high"),
+                 s.get("action", "skip"), s.get("channel", "both"), s.get("language", ""))
+                for s in fresh
+            ],
+        )
         await conn.commit()
-        return cursor.rowcount
+        return len(fresh)
+
+
+async def get_versions_missing_subtitle_scan(limit: int = 500) -> list[dict]:
+    """Return finished, non-ignored versions that have never had a subtitle scan.
+
+    Rows: {plex_guid, version_id, title, file_path}, oldest version first. A version counts as scanned
+    when subtitle_scan_state has a row for it, or a version-0 row for its title (a whole-title scan
+    from the import route). Feeds the one-time backfill of titles scanned before the language step
+    ran after every video scan.
+    """
+    async with get_connection() as conn:
+        rows = await (await conn.execute(
+            "SELECT tv.plex_guid, tv.id AS version_id, COALESCE(sj.title, '') AS title, tv.file_path "
+            "FROM title_versions tv JOIN scan_jobs sj ON sj.plex_guid = tv.plex_guid "
+            "WHERE tv.status = 'done' AND COALESCE(sj.ignored, 0) = 0 AND tv.file_path != '' "
+            "AND NOT EXISTS (SELECT 1 FROM subtitle_scan_state st WHERE st.plex_guid = tv.plex_guid "
+            "AND st.version_id IN (tv.id, 0)) "
+            "ORDER BY tv.id LIMIT ?",
+            (limit,),
+        )).fetchall()
+        return [dict(r) for r in rows]
 
 
 async def set_subtitle_scan_state(
