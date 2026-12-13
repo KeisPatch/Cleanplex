@@ -4,7 +4,7 @@ import { useT } from '../i18n'
 
 interface Enforcement {
   enabled: boolean
-  mute_mode: 'cut' | 'leave'
+  mute_mode: 'mute' | 'cut' | 'leave'
   backstop: boolean
   proxied_last_day: number
   plex: { relay?: string | null; dlna?: string | null; transcode_limit?: string | null }
@@ -85,6 +85,7 @@ export default function EnforcementPanel() {
           onChange={e => post('/api/enforcement', { mute_mode: e.target.value })}
           className="mt-1 block w-full max-w-xs px-3 py-2 bg-hayaa-card border border-hayaa-border rounded-lg text-sm text-gray-200"
         >
+          <option value="mute">{t('enf_mute_mute')}</option>
           <option value="leave">{t('enf_mute_leave')}</option>
           <option value="cut">{t('enf_mute_cut')}</option>
         </select>

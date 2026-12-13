@@ -21,18 +21,22 @@ import bisect
 import ipaddress
 import os
 import re
+import shutil
+import tempfile
 import time
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import parse_qsl
 
 import httpx
 from fastapi import FastAPI, Request, Response, WebSocket
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
+from . import stream_mute
 from .logger import get_logger
 
 logger = get_logger(__name__)
@@ -58,6 +62,13 @@ _SUBTITLES_PATH = "/video/:/transcode/universal/subtitles"
 _PROGRESS_PATHS = {"/:/timeline", "/:/progress"}
 _VARIANT = re.compile(r"^/video/:/transcode/universal/session/([^/]+)/base/index\.m3u8$")
 _SEGMENT = re.compile(r"^/video/:/transcode/universal/session/([^/]+)/base/(\d+)\.ts$")
+# A segment whose audio Hayaa silences: the edited playlist points the player here instead of
+# at Plex, and nginx sends it to the Python proxy (see serve_muted_segment).
+_MUTED_SEGMENT = re.compile(r"^/video/:/transcode/universal/session/([^/]+)/base/(\d+)-hayaa\.ts$")
+_MUTED_URI = re.compile(r"(\d+)\.ts(?=$|\?)")
+# Mute ranges come from subtitle cue times, which are close but not exact; a little padding
+# keeps the first and last syllable inside the silence.
+MUTE_PAD_MS = 500
 # Headers that describe one hop, not the message; they must not be copied through.
 _HOP_BY_HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "host"}
 
@@ -79,6 +90,9 @@ class PlaylistEdit:
     removed: list[int] = field(default_factory=list)  # segment indexes dropped
     spans: list[Range] = field(default_factory=list)  # removed time, original timeline, merged
     kept: int = 0
+    # Kept segment index -> silence windows (seconds from the segment's start) for its audio.
+    muted: dict[int, list[tuple[float, float]]] = field(default_factory=dict)
+    muted_at: dict[int, int] = field(default_factory=dict)  # muted segment index -> its nominal start (ms)
 
     @property
     def removed_ms(self) -> int:
@@ -97,6 +111,7 @@ def _first_at_or_after(keyframes: list[int], t_ms: float) -> float:
 
 def edit_playlist(
     text: str, ranges: list[Range], offset_ms: int = 0, keyframes: list[int] | None = None,
+    mutes: list[Range] | None = None,
 ) -> PlaylistEdit:
     """Drop every segment that overlaps one of *ranges* from a Plex variant playlist.
 
@@ -112,12 +127,21 @@ def edit_playlist(
     nominal start minus the tolerance) to its latest possible end (first keyframe at or
     after the nominal end) touches a range. The returned spans stay nominal, because the
     player's clock runs on the EXTINF durations it was given.
+
+    A kept segment that overlaps one of *mutes* stays in the playlist with its URI renamed
+    (00012.ts -> 00012-hayaa.ts) so the player fetches it from Hayaa, which serves it with the
+    audio silent inside the returned windows and the video untouched. In copy mode a segment
+    can start up to COPY_BOUNDARY_TOLERANCE_MS before its nominal time, putting film time later
+    inside it, so each window's end is pushed out by that much.
     """
     lines = text.splitlines()
     out: list[str] = []
     removed: list[int] = []
     spans: list[Range] = []
+    muted: dict[int, list[tuple[float, float]]] = {}
+    muted_at: dict[int, int] = {}
     kept = 0
+    late_ms = COPY_BOUNDARY_TOLERANCE_MS if keyframes else 0
     cursor_ms = float(offset_ms)
     index = 0
     after_gap = False
@@ -146,12 +170,21 @@ def edit_playlist(
             if after_gap:
                 out.append("#EXT-X-DISCONTINUITY")
                 after_gap = False
+            windows = [
+                (max(0.0, (m_start - start) / 1000), min(duration_ms, m_end + late_ms - start) / 1000)
+                for m_start, m_end in (mutes or ())
+                if m_start < end and m_end + late_ms > start
+            ]
+            if windows:
+                muted[index] = windows
+                muted_at[index] = round(start)
+                uri = _MUTED_URI.sub(r"\1-hayaa.ts", uri, count=1)
             out.extend((lines[i], uri))
             kept += 1
         cursor_ms = end
         index += 1
         i += 2
-    return PlaylistEdit("\n".join(out) + "\n", removed, spans, kept)
+    return PlaylistEdit("\n".join(out) + "\n", removed, spans, kept, muted, muted_at)
 
 
 def original_to_edited(t_ms: int, spans: list[Range]) -> int:
@@ -347,6 +380,10 @@ class _Session:
     recorded: set[int] = field(default_factory=set)  # cut indexes already recorded
     keyframes: list[int] | None = None  # set when the stream is a copy (see edit_playlist)
     version_id: int = 0
+    mutes: list[Range] = field(default_factory=list)  # what to silence, decided when the stream started
+    muted: dict[int, list[tuple[float, float]]] = field(default_factory=dict)  # segment index -> windows (s)
+    muted_at: dict[int, int] = field(default_factory=dict)  # segment index -> nominal start (ms)
+    mutes_recorded: set[int] = field(default_factory=set)  # muted segment indexes already recorded
 
 
 RangesProvider = Callable[[str, str | None], Awaitable[list[Range]]]  # (rating_key, username) -> ranges
@@ -362,6 +399,7 @@ class Decision:
     ranges: list[Range] = field(default_factory=list)
     username: str | None = None
     version_id: int = 0
+    mutes: list[Range] = field(default_factory=list)  # ranges whose audio is silenced, not cut
 
 
 @dataclass
@@ -370,7 +408,8 @@ class Policy:
 
     1. The client cannot be skipped live (client_controllable says it can't).
     2. The viewer has filtering turned on (filter_enabled).
-    3. The title has segments that viewer's settings would actually skip (ranges_for is non-empty).
+    3. The title has segments that viewer's settings would actually skip or mute (ranges_for or
+       mutes_for is non-empty).
 
     A check left as None is not applied, which is how the standalone --cuts mode edits everything.
     Checks run cheapest first, and a failed one stops the rest: a client the live skip already
@@ -385,6 +424,7 @@ class Policy:
     unknown_user_filtered: bool = True
     closers: list[Callable[[], Awaitable[None]]] = field(default_factory=list)
     version_ranges_for: VersionRangesProvider | None = None
+    mutes_for: VersionRangesProvider | None = None  # ranges to silence in the stream's audio
 
 
 def cut_boundaries(removed: list[int]) -> dict[int, int]:
@@ -431,6 +471,44 @@ async def record_cut_played(session: "_Session", span: Range) -> int:
     return recorded
 
 
+async def record_mutes_played(session: "_Session", index: int) -> int:
+    """Record a mute event for each fired mute segment heard in HLS segment *index*.
+
+    Called when a muted HLS segment is served; a mute segment counts when it overlaps the
+    HLS segment's silence windows (converted back to the film's time). Each is recorded once.
+    """
+    from . import database as db
+    from . import events
+    from .filter_engine import _is_filtered, _resolve_action
+
+    if session.version_id:
+        segments = await db.get_segments_for_version(session.version_id)
+    else:
+        segments = await db.get_active_segments_for_rating_key(session.rating_key)
+    prefs = await db.get_user_category_prefs(session.username) if session.username else {}
+    recorded = 0
+    for seg in segments:
+        if _resolve_action(seg, prefs) != "mute" or not _is_filtered(seg, prefs):
+            continue
+        at = session.muted_at.get(index, 0)
+        silenced = [(at + a * 1000, at + b * 1000) for a, b in session.muted.get(index, [])]
+        if not any(seg["start_ms"] < w_end and seg["end_ms"] > w_start for w_start, w_end in silenced):
+            continue
+        key = -int(seg["id"])  # negative: segment ids, kept apart from the HLS indexes in the same set
+        if key in session.mutes_recorded:
+            continue
+        session.mutes_recorded.add(key)
+        await db.record_skip_event(
+            plex_guid=seg["plex_guid"], title=seg.get("title", ""), username=session.username or "",
+            client_identifier=session.client_id, client_title=session.client_title,
+            category=seg.get("category", ""), action="mute", segment_id=seg["id"],
+            position_ms=seg["start_ms"], target_ms=seg["end_ms"], success=True, latency_ms=0,
+        )
+        events.publish("skip_recorded", guid=seg["plex_guid"])
+        recorded += 1
+    return recorded
+
+
 # Products live skipping can never reach: a browser exposes no control port and the server
 # answers its player commands with 404 (verified on Plex Web 4.162, 2026-11-05). Waiting to
 # learn that from a failed skip would let the first viewing play the segment.
@@ -463,9 +541,11 @@ async def decide(
         ranges = await policy.version_ranges_for(rating_key, username, version_id)
     else:
         ranges = await policy.ranges_for(rating_key, username)
-    if not ranges:
+    mutes = await policy.mutes_for(rating_key, username, version_id) if policy.mutes_for is not None else []
+    if not ranges and not mutes:
         return Decision(False, "no eligible segments for this title", username=username, version_id=version_id or 0)
-    return Decision(True, f"{len(ranges)} range(s) to cut", ranges, username, version_id=version_id or 0)
+    return Decision(True, f"{len(ranges)} range(s) to cut, {len(mutes)} to mute", ranges, username,
+                    version_id=version_id or 0, mutes=mutes)
 
 
 def static_ranges(ranges: list[Range]) -> RangesProvider:
@@ -491,13 +571,40 @@ def eligible_ranges(pre_ms: int = 3000, post_ms: int = 3000) -> VersionRangesPro
         else:
             segments = await db.get_active_segments_for_rating_key(rating_key)
         prefs = await db.get_user_category_prefs(username) if username else {}
-        # A playlist cannot lower the volume: mute segments are either cut or left alone (#184).
+        # Mute segments are cut only in "cut" mode; "mute" silences them (eligible_mutes) and
+        # "leave" plays them unfiltered on edited streams (#184).
         cut_mutes = (await db.get_setting("enforcement_mute_mode", "leave")) == "cut"
         actions = {"skip", "mute"} if cut_mutes else {"skip"}
         return [
             (max(0, seg["start_ms"] - pre_ms), seg["end_ms"] + post_ms)
             for seg in segments
             if _is_filtered(seg, prefs) and _resolve_action(seg, prefs) in actions
+        ]
+
+    return provider
+
+
+def eligible_mutes(pad_ms: int = MUTE_PAD_MS) -> VersionRangesProvider:
+    """Provider of the ranges whose audio this viewer's settings silence, when the mute mode is "mute".
+
+    Each mute segment that fires for the viewer becomes a range padded by *pad_ms*; in "cut" and
+    "leave" modes there are none (cut mode hands them to eligible_ranges instead).
+    """
+    from . import database as db
+    from .filter_engine import _is_filtered, _resolve_action
+
+    async def provider(rating_key: str, username: str | None, version_id: int | None = None) -> list[Range]:
+        if (await db.get_setting("enforcement_mute_mode", "mute")) != "mute":
+            return []
+        if version_id is not None and version_id > 0:
+            segments = await db.get_segments_for_version(version_id)
+        else:
+            segments = await db.get_active_segments_for_rating_key(rating_key)
+        prefs = await db.get_user_category_prefs(username) if username else {}
+        return [
+            (max(0, seg["start_ms"] - pad_ms), seg["end_ms"] + pad_ms)
+            for seg in segments
+            if _is_filtered(seg, prefs) and _resolve_action(seg, prefs) == "mute"
         ]
 
     return provider
@@ -607,6 +714,7 @@ def db_policy(
     return Policy(
         ranges_for=provider,
         version_ranges_for=provider,
+        mutes_for=eligible_mutes(),
         client_controllable=None if ignore_client else lan_client_controllable,
         resolve_user=users,
         filter_enabled=db_filter_enabled,
@@ -667,7 +775,9 @@ def create_proxy_app(
             ranges=stored["ranges"], username=stored["username"] or None, client_id=stored["client_id"],
             client_title=stored["client_title"],
             keyframes=await _keyframes_for(stored["rating_key"], vid or None),
-            version_id=vid,
+            version_id=vid, mutes=stored.get("mutes") or [],
+            muted={int(k): [tuple(w) for w in v] for k, v in ((stored.get("muted") or {}).get("windows") or {}).items()},
+            muted_at={int(k): int(v) for k, v in ((stored.get("muted") or {}).get("at") or {}).items()},
         )
         found.after_cut = cut_boundaries(found.removed)
         state["sessions"][session_id] = found
@@ -680,7 +790,8 @@ def create_proxy_app(
                     "rating_key": sess.rating_key, "version_id": sess.version_id,
                     "username": sess.username, "client_id": sess.client_id,
                     "client_title": sess.client_title, "offset_ms": sess.offset_ms, "ranges": sess.ranges,
-                    "spans": sess.spans, "removed": sess.removed,
+                    "spans": sess.spans, "removed": sess.removed, "mutes": sess.mutes,
+                    "muted": {"windows": sess.muted, "at": sess.muted_at},
                 })
             except Exception as exc:  # persistence must never break playback
                 logger.warning("Could not store proxy session %s: %s", session_id, exc)
@@ -816,6 +927,57 @@ def create_proxy_app(
             except Exception as exc:  # recording is bookkeeping; it must never break playback
                 logger.warning("Could not record a skip for session %s: %s", session_id, exc)
 
+    async def _serve_muted(session_id: str, index: int, request: Request, params: dict[str, str]) -> Response:
+        """Serve segment *index* of a session with its audio silent inside the session's mute windows.
+
+        The only segment bytes that pass through Python (CLAUDE.md 5.9): Plex's segment is spooled
+        to a temporary file, ffmpeg copies its video and re-encodes its audio with the windows
+        silenced, and the result is streamed from disk. Failing closed: if the mute fails the
+        player gets a 503, never the unmuted original.
+        """
+        sess = await _get_session(session_id)
+        windows = sess.muted.get(index) if sess else None
+        if not windows:
+            return Response(status_code=404)
+        client: httpx.AsyncClient = request.app.state.client
+        original = request.url.path.replace("-hayaa.ts", ".ts")
+        workdir = Path(tempfile.mkdtemp(prefix="hayaa-mute-"))
+        src, dst = workdir / "in.ts", workdir / "out.ts"
+        try:
+            upstream = await client.send(
+                client.build_request("GET", original, params=params, headers=_forward_headers(request)), stream=True
+            )
+            try:
+                if upstream.status_code != 200:
+                    shutil.rmtree(workdir, ignore_errors=True)
+                    return Response(status_code=upstream.status_code)
+                with src.open("wb") as fh:
+                    if upstream.is_stream_consumed:  # some transports (the test mock) hand back a read body
+                        await asyncio.to_thread(fh.write, upstream.content)
+                    else:
+                        async for chunk in upstream.aiter_raw():
+                            await asyncio.to_thread(fh.write, chunk)
+            finally:
+                await upstream.aclose()
+            await stream_mute.mute_segment(src, dst, windows)
+        except Exception as exc:
+            shutil.rmtree(workdir, ignore_errors=True)
+            logger.warning("Could not mute segment %d of session %s: %s", index, session_id, exc)
+            return Response("Could not prepare the filtered audio for this part.", status_code=503)
+        logger.info("Served segment %d of session %s with audio muted in %s", index, session_id, windows)
+        await _record_muted(sess, index)
+        return FileResponse(dst, media_type="video/mp2t",
+                            background=BackgroundTask(shutil.rmtree, workdir, ignore_errors=True))
+
+    async def _record_muted(sess: "_Session", index: int) -> None:
+        if index in sess.mutes_recorded:
+            return
+        sess.mutes_recorded.add(index)
+        try:
+            await record_mutes_played(sess, index)
+        except Exception as exc:  # bookkeeping must never break playback
+            logger.warning("Could not record a mute: %s", exc)
+
     @app.get("/_proxy/authorize")
     async def authorize(request: Request) -> Response:
         """nginx auth_request for direct file requests: 204 to serve the bytes from Plex, 403 to refuse.
@@ -842,6 +1004,10 @@ def create_proxy_app(
             sess = await _get_session(seg.group(1))
             if sess and int(seg.group(2)) in set(sess.removed):
                 logger.info("Refused removed segment %s of session %s", seg.group(2), seg.group(1))
+                return Response(status_code=403)
+            if sess and int(seg.group(2)) in sess.muted:
+                # Its audio carries a muted line: only the -hayaa copy may be played.
+                logger.info("Refused unmuted segment %s of session %s", seg.group(2), seg.group(1))
                 return Response(status_code=403)
             await _note_segment(seg.group(1), int(seg.group(2)))
         return Response(status_code=204)
@@ -953,7 +1119,7 @@ def create_proxy_app(
                         rating_key, offset_ms, ranges=decision.ranges, username=decision.username, client_id=client_id,
                         client_title=params.get("X-Plex-Device-Name") or params.get("X-Plex-Product", ""),
                         keyframes=keyframes or None,
-                        version_id=decision.version_id,
+                        version_id=decision.version_id, mutes=decision.mutes,
                     )
                     if client_id:
                         state["by_client"][(client_id, rating_key)] = session_id
@@ -978,8 +1144,10 @@ def create_proxy_app(
                                       params={k: v for k, v in params.items() if k.lower().startswith("x-plex")},
                                       headers=_forward_headers(request))
                 if pl.status_code == 200:
-                    edit = edit_playlist(pl.text, sub_session.ranges, sub_session.offset_ms, sub_session.keyframes)
+                    edit = edit_playlist(pl.text, sub_session.ranges, sub_session.offset_ms, sub_session.keyframes,
+                                         sub_session.mutes)
                     sub_session.spans, sub_session.removed = edit.spans, edit.removed
+                    sub_session.muted, sub_session.muted_at = edit.muted, edit.muted_at
                     sub_session.after_cut = cut_boundaries(edit.removed)
                     await _save_session(sid, sub_session)
             shifter = SubtitleShifter(sub_session.spans, sub_session.offset_ms)
@@ -1007,17 +1175,25 @@ def create_proxy_app(
             session = await _get_session(variant.group(1))
             if upstream.status_code != 200 or session is None:
                 return Response(upstream.content, upstream.status_code, _response_headers(upstream))
-            edit = edit_playlist(upstream.text, session.ranges, session.offset_ms, session.keyframes)
+            edit = edit_playlist(upstream.text, session.ranges, session.offset_ms, session.keyframes, session.mutes)
             session.spans = edit.spans
             session.removed = edit.removed
+            session.muted, session.muted_at = edit.muted, edit.muted_at
             session.after_cut = cut_boundaries(edit.removed)
             await _save_session(variant.group(1), session)
-            logger.info("Edited playlist for session %s: removed %d segment(s), %d ms",
-                        variant.group(1), len(edit.removed), edit.removed_ms)
+            logger.info("Edited playlist for session %s: removed %d segment(s), %d ms; muting audio in %d",
+                        variant.group(1), len(edit.removed), edit.removed_ms, len(edit.muted))
             return Response(edit.text, 200, _response_headers(upstream), media_type="application/vnd.apple.mpegurl")
+
+        muted_segment = _MUTED_SEGMENT.match(full_path)
+        if muted_segment:
+            return await _serve_muted(muted_segment.group(1), int(muted_segment.group(2)), request, params)
 
         segment = _SEGMENT.match(full_path)
         if segment:
+            seg_session = await _get_session(segment.group(1))
+            if seg_session and int(segment.group(2)) in seg_session.muted:
+                return Response(status_code=403)
             await _note_segment(segment.group(1), int(segment.group(2)))
 
         body = await request.body()

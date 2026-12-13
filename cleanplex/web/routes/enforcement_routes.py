@@ -16,7 +16,7 @@ router = APIRouter(prefix="/api/enforcement", tags=["enforcement"])
 
 class EnforcementUpdate(BaseModel):
     enabled: bool | None = None
-    mute_mode: str | None = Field(default=None, pattern="^(cut|leave)$")
+    mute_mode: str | None = Field(default=None, pattern="^(mute|cut|leave)$")
     backstop: bool | None = None
 
 
@@ -38,7 +38,7 @@ async def get_enforcement():
         logger.debug("Could not read Plex preferences: %s", exc)
     return {
         "enabled": await db.get_setting("enforcement_enabled", "0") == "1",
-        "mute_mode": await db.get_setting("enforcement_mute_mode", "leave"),
+        "mute_mode": await db.get_setting("enforcement_mute_mode", "mute"),
         "backstop": await db.get_setting("enforcement_backstop", "1") == "1",
         "proxied_last_day": await db.count_recent_proxy_sessions(24),
         "plex": plex,

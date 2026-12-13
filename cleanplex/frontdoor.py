@@ -220,6 +220,8 @@ http {{
         location ~ ^/video/:/transcode/universal/session/[^/]+/base/index\\.m3u8$ {{ proxy_pass http://cleanplex_proxy; }}
         location ~ ^/:/(timeline|progress) {{ proxy_pass http://cleanplex_proxy; }}
 
+        # A segment carrying a muted line: Python serves it with the audio silenced (stream_mute).
+        location ~ ^/video/:/transcode/universal/session/[^/]+/base/\\d+-hayaa\\.ts$ {{ proxy_pass http://cleanplex_proxy; }}
         # Video segments: bytes from Plex; Python only notes the request (played cuts).
         location ~ ^/video/:/transcode/universal/session/[^/]+/base/\\d+\\.ts$ {{
             auth_request /_cleanplex/segment;

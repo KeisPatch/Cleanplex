@@ -479,9 +479,10 @@ DEFAULT_SETTINGS = {
     # Also render previews whenever the scan queue is empty, not only inside the window.
     "hover_when_idle": "1",
     "verifier_loss_pct": "0",
-    # Stream proxy enforcement (#184). Mute segments cannot be muted by editing a playlist:
-    # "cut" removes them like skips, "leave" plays them unfiltered on edited streams.
-    "enforcement_mute_mode": "leave",
+    # Stream proxy enforcement (#184): what an edited stream does with mute segments. "mute"
+    # silences their audio and keeps the picture, "cut" removes them like skips, "leave" plays
+    # them unfiltered. Skip segments are always cut.
+    "enforcement_mute_mode": "mute",
     # Stop a filtered viewer's stream of a flagged title that never passed the proxy.
     "enforcement_backstop": "1",
     # Set when the front door is installed (every client reaches Plex through the proxy).
@@ -611,6 +612,8 @@ async def init_db() -> None:
             "ALTER TABLE title_parts ADD COLUMN version_id INTEGER DEFAULT 0",
             "CREATE INDEX IF NOT EXISTS idx_title_parts_version ON title_parts(version_id)",
             "ALTER TABLE proxy_sessions ADD COLUMN version_id INTEGER DEFAULT 0",
+            "ALTER TABLE proxy_sessions ADD COLUMN mutes TEXT DEFAULT '[]'",
+            "ALTER TABLE proxy_sessions ADD COLUMN muted TEXT DEFAULT '{}'",
             # What Hayaa sync needs to push the scan of a removed title (#228, #235).
             "ALTER TABLE removed_titles ADD COLUMN plex_media_id TEXT DEFAULT ''",
             "ALTER TABLE removed_titles ADD COLUMN resolution TEXT DEFAULT ''",
@@ -3843,30 +3846,34 @@ async def get_scan_jobs_by_guids(guids: list[str]) -> dict[str, dict]:
 
 
 async def save_proxy_session(session_id: str, data: dict) -> None:
-    """Insert or update a proxy session: rating_key, version_id, username, client_id, client_title, offset_ms, ranges, spans, removed."""
+    """Insert or update a proxy session: rating_key, version_id, username, client_id, client_title, offset_ms,
+    ranges, spans, removed, mutes (ranges whose audio is silenced) and muted ({windows, at} per muted segment)."""
     async with get_connection() as conn:
         await conn.execute(
             "INSERT INTO proxy_sessions(session_id, rating_key, version_id, username, client_id, client_title, offset_ms, "
-            "ranges, spans, removed, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP) "
+            "ranges, spans, removed, mutes, muted, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP) "
             "ON CONFLICT(session_id) DO UPDATE SET spans=excluded.spans, removed=excluded.removed, "
+            "muted=excluded.muted, "
             "version_id=CASE WHEN excluded.version_id > 0 THEN excluded.version_id ELSE proxy_sessions.version_id END, "
             "updated_at=CURRENT_TIMESTAMP",
             (session_id, data["rating_key"], int(data.get("version_id") or 0), data.get("username") or "",
              data.get("client_id", ""), data.get("client_title", ""), data.get("offset_ms", 0),
-             json.dumps(data.get("ranges", [])), json.dumps(data.get("spans", [])), json.dumps(data.get("removed", []))),
+             json.dumps(data.get("ranges", [])), json.dumps(data.get("spans", [])), json.dumps(data.get("removed", [])),
+             json.dumps(data.get("mutes", [])), json.dumps(data.get("muted", {}))),
         )
         await conn.commit()
 
 
 async def get_proxy_session(session_id: str) -> dict | None:
-    """Return a stored proxy session with ranges/spans/removed decoded, or None."""
+    """Return a stored proxy session with ranges/spans/removed/mutes/muted decoded, or None."""
     async with get_connection() as conn:
         row = await (await conn.execute("SELECT * FROM proxy_sessions WHERE session_id=?", (session_id,))).fetchone()
     if not row:
         return None
     d = dict(row)
-    for key in ("ranges", "spans", "removed"):
-        d[key] = [tuple(x) if isinstance(x, list) else x for x in json.loads(d[key] or "[]")]
+    for key in ("ranges", "spans", "removed", "mutes"):
+        d[key] = [tuple(x) if isinstance(x, list) else x for x in json.loads(d.get(key) or "[]")]
+    d["muted"] = json.loads(d.get("muted") or "{}")
     return d
 
 

@@ -18,10 +18,10 @@ def _client(prefs=None):
     return c
 
 
-async def test_defaults_are_off_with_relay_and_dlna_recommended_off(http_client):
+async def test_defaults_are_off_with_mutes_silenced_and_relay_and_dlna_recommended_off(http_client):
     with patch("cleanplex.web.routes.enforcement_routes.plex_mod.get_client", return_value=_client()):
         data = (await http_client.get("/api/enforcement")).json()
-    assert data["enabled"] is False and data["mute_mode"] == "leave" and data["backstop"] is True
+    assert data["enabled"] is False and data["mute_mode"] == "mute" and data["backstop"] is True
     assert data["plex"] == {"relay": "1", "dlna": "1", "transcode_limit": "2"}
     assert data["recommendations"] == {"relay": False, "dlna": False}
 

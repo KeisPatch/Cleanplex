@@ -479,7 +479,7 @@ Settings → **Stream Filtering**:
 
 | Setting | Default | Notes |
 |---|---|---|
-| Mute segments in filtered streams | Leave | A stream cannot be muted by editing it: profanity is either cut like a skip or left in (`enforcement_mute_mode`: `cut`/`leave`) |
+| Mute segments in filtered streams | Silence the audio | What an edited stream does with profanity (`enforcement_mute_mode`): `mute` silences the audio of each muted line and keeps the picture playing (only the audio of the few seconds around the line is re-encoded), `cut` removes it like a skip, `leave` plays it. Skips (nudity) are always cut |
 | Stop streams that bypassed the front door | On | Acts only once the front door is installed (`enforcement_enabled`, set by the installer) |
 | Plex Relay | — | **Recommended off**: relayed streams never reach the front door. Remote viewers then need Plex's direct remote access (Settings → Remote Access, "mapped"); behind CGNAT without a port forward they lose remote access |
 | Plex DLNA | — | Recommended off: DLNA serves files on its own port |
