@@ -902,6 +902,7 @@ def create_proxy_app(
         else:
             return False
         if not rating_key:
+            logger.info("Allowed direct file request for part %d: no title is known for it", part_id)
             return False
         plex_token = params.get("X-Plex-Token") or request.headers.get("x-plex-token", "")
         key = (plex_token, rating_key, version_id or 0)
@@ -915,6 +916,9 @@ def create_proxy_app(
                 policy, rating_key, client_id, _remote_ip(request), plex_token, product, version_id=version_id
             )
             state["part_decisions"][key] = (time.monotonic() + _PART_DECISION_TTL_S, decision)
+            if not decision.inject:
+                logger.info("Allowed direct file request for rating key %s (version %s, part %d): %s",
+                            rating_key, version_id, part_id, decision.reason)
         if decision.inject:
             # Fail closed: the original file of a flagged version cannot be edited.
             logger.info("Refused direct file request for rating key %s (version %s): %s",
@@ -984,9 +988,15 @@ def create_proxy_app(
             await stream_mute.mute_segment(src, dst, windows)
         except Exception as exc:
             size = src.stat().st_size if src.exists() else 0
+            head = ""
+            if size:
+                with src.open("rb") as fh:
+                    head = fh.read(16).hex()
+                # Keep the newest body that could not be muted, for diagnosis (one file, overwritten).
+                shutil.copyfile(src, Path(tempfile.gettempdir()) / "hayaa-mute-last-failure.bin")
             shutil.rmtree(workdir, ignore_errors=True)
-            logger.warning("Could not mute segment %d of session %s (%d bytes from Plex, encoding %r): %s",
-                           index, session_id, size, encoding, exc)
+            logger.warning("Could not mute segment %d of session %s (%d bytes from Plex, encoding %r, starts %s): %s",
+                           index, session_id, size, encoding, head, exc)
             return Response("Could not prepare the filtered audio for this part.", status_code=503)
         logger.info("Served segment %d of session %s with audio muted in %s", index, session_id, windows)
         await _record_muted(sess, index)
@@ -1122,6 +1132,13 @@ def create_proxy_app(
 
         if full_path in _START_PATHS or full_path == _DECISION_PATH:
             decision = await _decide_playback(request, params)
+            if decision and decision.inject:
+                extra = params.get("X-Plex-Client-Profile-Extra") or request.headers.get("x-plex-client-profile-extra", "")
+                logger.info("Playback request %s from %s: protocol=%s directPlay=%s directStream=%s "
+                            "mediaIndex=%s profile-extra=%s", full_path.rsplit("/", 1)[-1],
+                            params.get("X-Plex-Product") or request.headers.get("x-plex-product", ""),
+                            params.get("protocol"), params.get("directPlay"), params.get("directStream"),
+                            params.get("mediaIndex"), extra[:600])
             if decision and decision.inject and (
                 params.get("protocol", "hls") != "hls" or full_path.endswith(".mpd")
             ):
@@ -1199,6 +1216,9 @@ def create_proxy_app(
             session = await _get_session(variant.group(1))
             if upstream.status_code != 200 or session is None:
                 return Response(upstream.content, upstream.status_code, _response_headers(upstream))
+            tags = [line[:200] for line in upstream.text.splitlines()[:12]
+                    if line.startswith(("#EXT-X-MAP", "#EXT-X-VERSION", "#EXT-X-TARGETDURATION"))]
+            logger.info("Playlist for session %s: %s", variant.group(1), tags)
             edit = edit_playlist(upstream.text, session.ranges, session.offset_ms, session.keyframes, session.mutes)
             session.spans = edit.spans
             session.removed = edit.removed
