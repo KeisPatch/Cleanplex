@@ -949,12 +949,16 @@ def create_proxy_app(
         original = request.url.path.replace("-hayaa.ts", ".ts")
         workdir = Path(tempfile.mkdtemp(prefix="hayaa-mute-"))
         src, dst = workdir / "in.ts", workdir / "out.ts"
+        encoding = ""
         try:
+            # ffmpeg needs the plain TS bytes, but players built on OkHttp (Plex for Android) ask
+            # for gzip and Plex then compresses the segment; the player never sees this body.
+            headers = {**_forward_headers(request), "accept-encoding": "identity"}
             for attempt in range(_PLACEHOLDER_RETRIES + 1):
                 upstream = await client.send(
-                    client.build_request("GET", original, params=params, headers=_forward_headers(request)),
-                    stream=True,
+                    client.build_request("GET", original, params=params, headers=headers), stream=True
                 )
+                encoding = upstream.headers.get("content-encoding", "")
                 try:
                     if upstream.status_code != 200:
                         shutil.rmtree(workdir, ignore_errors=True)
@@ -963,7 +967,8 @@ def create_proxy_app(
                         if upstream.is_stream_consumed:  # some transports (the test mock) hand back a read body
                             await asyncio.to_thread(fh.write, upstream.content)
                         else:
-                            async for chunk in upstream.aiter_raw():
+                            # aiter_bytes, not aiter_raw: decoded even if Plex compresses regardless.
+                            async for chunk in upstream.aiter_bytes():
                                 await asyncio.to_thread(fh.write, chunk)
                 finally:
                     await upstream.aclose()
@@ -978,8 +983,10 @@ def create_proxy_app(
                                     background=BackgroundTask(shutil.rmtree, workdir, ignore_errors=True))
             await stream_mute.mute_segment(src, dst, windows)
         except Exception as exc:
+            size = src.stat().st_size if src.exists() else 0
             shutil.rmtree(workdir, ignore_errors=True)
-            logger.warning("Could not mute segment %d of session %s: %s", index, session_id, exc)
+            logger.warning("Could not mute segment %d of session %s (%d bytes from Plex, encoding %r): %s",
+                           index, session_id, size, encoding, exc)
             return Response("Could not prepare the filtered audio for this part.", status_code=503)
         logger.info("Served segment %d of session %s with audio muted in %s", index, session_id, windows)
         await _record_muted(sess, index)

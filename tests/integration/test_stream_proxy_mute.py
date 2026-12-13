@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import array
 import json
+import gzip
 import math
 import shutil
 import subprocess
@@ -264,6 +265,31 @@ async def test_a_not_ready_placeholder_is_fetched_again_until_the_real_segment_a
 
     assert calls["n"] == 3
     assert resp.status_code == 200
+    assert all(level < -90 for level in _loudness(resp.content, tmp_path)[5:8])
+
+
+@needs_ffmpeg
+async def test_a_player_asking_for_gzip_still_gets_a_muted_segment(real_segment, tmp_path):
+    """Plex for Android (OkHttp) sends Accept-Encoding: gzip; ffmpeg must still get plain TS."""
+    plex = FakePlex(real_segment)
+
+    def gzips_when_asked(request: httpx.Request) -> httpx.Response:
+        resp = plex(request)
+        if request.url.path.endswith(".ts") and "gzip" in request.headers.get("accept-encoding", ""):
+            return httpx.Response(200, content=gzip.compress(real_segment),
+                                  headers={"content-type": "video/MP2T", "content-encoding": "gzip"})
+        return resp
+
+    app = create_proxy_app("http://plex.test", Policy(ranges_for=static_ranges([]), mutes_for=_static([(7_000, 9_000)])),
+                           token="T", transport=httpx.MockTransport(gzips_when_asked))
+    async with app.router.lifespan_context(app):
+        client, _ = await _started(app)
+        resp = await client.get(f"{BASE}/00001-hayaa.ts", headers={"accept-encoding": "gzip"})
+        await client.aclose()
+
+    assert resp.status_code == 200
+    segment_requests = [r for r in plex.seen if r.url.path.endswith("00001.ts")]
+    assert segment_requests and all(r.headers["accept-encoding"] == "identity" for r in segment_requests)
     assert all(level < -90 for level in _loudness(resp.content, tmp_path)[5:8])
 
 
