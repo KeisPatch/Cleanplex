@@ -241,8 +241,50 @@ async def test_the_unmuted_original_of_a_muted_segment_is_refused():
     assert other.status_code == 204
 
 
+@needs_ffmpeg
+async def test_a_not_ready_placeholder_is_fetched_again_until_the_real_segment_arrives(real_segment, tmp_path):
+    placeholder = b"\x47" + b"\xff" * 187
+    plex = FakePlex(placeholder)
+    calls = {"n": 0}
+    real_call = plex.__call__
+
+    def ready_on_third_try(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("00001.ts"):
+            calls["n"] += 1
+            plex.segment = placeholder if calls["n"] < 3 else real_segment
+        return real_call(request)
+
+    app = create_proxy_app("http://plex.test", Policy(ranges_for=static_ranges([]), mutes_for=_static([(7_000, 9_000)])),
+                           token="T", transport=httpx.MockTransport(ready_on_third_try))
+    with patch.object(sp, "_PLACEHOLDER_WAIT_S", 0):
+        async with app.router.lifespan_context(app):
+            client, _ = await _started(app)
+            resp = await client.get(f"{BASE}/00001-hayaa.ts")
+            await client.aclose()
+
+    assert calls["n"] == 3
+    assert resp.status_code == 200
+    assert all(level < -90 for level in _loudness(resp.content, tmp_path)[5:8])
+
+
+async def test_a_placeholder_that_never_fills_is_passed_on_unchanged():
+    placeholder = b"\x47" + b"\xff" * 187
+    plex = FakePlex(placeholder)
+    app = await _proxy(plex)
+    mute = AsyncMock()
+    with patch.object(sp, "_PLACEHOLDER_WAIT_S", 0), patch.object(stream_mute, "mute_segment", mute):
+        async with app.router.lifespan_context(app):
+            client, _ = await _started(app)
+            resp = await client.get(f"{BASE}/00001-hayaa.ts")
+            await client.aclose()
+
+    assert resp.status_code == 200 and resp.content == placeholder
+    assert sum(r.url.path.endswith("00001.ts") for r in plex.seen) == sp._PLACEHOLDER_RETRIES + 1
+    mute.assert_not_called()
+
+
 async def test_a_failed_mute_fails_closed_and_never_serves_the_original():
-    app = await _proxy(FakePlex())
+    app = await _proxy(FakePlex(b"\x47" * 188 * 10))
     async with app.router.lifespan_context(app):
         client, _ = await _started(app)
         with patch.object(stream_mute, "mute_segment", AsyncMock(side_effect=stream_mute.MuteError("bad"))):

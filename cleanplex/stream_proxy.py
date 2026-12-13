@@ -65,6 +65,12 @@ _SEGMENT = re.compile(r"^/video/:/transcode/universal/session/([^/]+)/base/(\d+)
 # A segment whose audio Hayaa silences: the edited playlist points the player here instead of
 # at Plex, and nginx sends it to the Python proxy (see serve_muted_segment).
 _MUTED_SEGMENT = re.compile(r"^/video/:/transcode/universal/session/([^/]+)/base/(\d+)-hayaa\.ts$")
+# Plex answers a segment its transcoder has not written yet with one or two bare TS packets (188 bytes
+# each) instead of waiting. Nothing in that is audible, so after waiting for the real segment the
+# placeholder may be served as is; anything larger is muted or refused.
+_PLACEHOLDER_MAX_BYTES = 2 * 188
+_PLACEHOLDER_RETRIES = 20
+_PLACEHOLDER_WAIT_S = 0.5
 _MUTED_URI = re.compile(r"(\d+)\.ts(?=$|\?)")
 # Mute ranges come from subtitle cue times, which are close but not exact; a little padding
 # keeps the first and last syllable inside the silence.
@@ -944,21 +950,32 @@ def create_proxy_app(
         workdir = Path(tempfile.mkdtemp(prefix="hayaa-mute-"))
         src, dst = workdir / "in.ts", workdir / "out.ts"
         try:
-            upstream = await client.send(
-                client.build_request("GET", original, params=params, headers=_forward_headers(request)), stream=True
-            )
-            try:
-                if upstream.status_code != 200:
-                    shutil.rmtree(workdir, ignore_errors=True)
-                    return Response(status_code=upstream.status_code)
-                with src.open("wb") as fh:
-                    if upstream.is_stream_consumed:  # some transports (the test mock) hand back a read body
-                        await asyncio.to_thread(fh.write, upstream.content)
-                    else:
-                        async for chunk in upstream.aiter_raw():
-                            await asyncio.to_thread(fh.write, chunk)
-            finally:
-                await upstream.aclose()
+            for attempt in range(_PLACEHOLDER_RETRIES + 1):
+                upstream = await client.send(
+                    client.build_request("GET", original, params=params, headers=_forward_headers(request)),
+                    stream=True,
+                )
+                try:
+                    if upstream.status_code != 200:
+                        shutil.rmtree(workdir, ignore_errors=True)
+                        return Response(status_code=upstream.status_code)
+                    with src.open("wb") as fh:
+                        if upstream.is_stream_consumed:  # some transports (the test mock) hand back a read body
+                            await asyncio.to_thread(fh.write, upstream.content)
+                        else:
+                            async for chunk in upstream.aiter_raw():
+                                await asyncio.to_thread(fh.write, chunk)
+                finally:
+                    await upstream.aclose()
+                if src.stat().st_size > _PLACEHOLDER_MAX_BYTES or attempt == _PLACEHOLDER_RETRIES:
+                    break
+                await asyncio.sleep(_PLACEHOLDER_WAIT_S)
+            if src.stat().st_size <= _PLACEHOLDER_MAX_BYTES:
+                # Still Plex's not-ready placeholder: no audio in it, so it is passed on unchanged.
+                logger.info("Segment %d of session %s is not ready at Plex; passing its placeholder on",
+                            index, session_id)
+                return FileResponse(src, media_type="video/mp2t",
+                                    background=BackgroundTask(shutil.rmtree, workdir, ignore_errors=True))
             await stream_mute.mute_segment(src, dst, windows)
         except Exception as exc:
             shutil.rmtree(workdir, ignore_errors=True)
