@@ -32,7 +32,9 @@ from .logger import get_logger
 
 logger = get_logger(__name__)
 
-WHISPER_DIR: Path = Path.home() / ".cleanplex" / "models" / "whisper"
+# Under the data dir, not the home dir: in the container HOME is /tmp, and a model there would be
+# downloaded again (about 0.5 GB for small.en) every time the container is recreated.
+WHISPER_DIR: Path = Path(os.environ.get("CLEANPLEX_DATA", Path.home() / ".cleanplex")) / "models" / "whisper"
 
 # Silence added each side of a word. Whisper's word times (cross-attention alignment) are good to
 # roughly a tenth of a second; this keeps the first and last consonant inside the mute without
