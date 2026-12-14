@@ -465,3 +465,56 @@ async def test_a_title_with_nothing_to_filter_keeps_direct_play():
             await client.get("/video/:/transcode/universal/decision", params={
                 "path": "/library/metadata/42", "session": SESSION, "directPlay": "1", "directStream": "1"})
     assert plex.seen[-1].url.params["directPlay"] == "1"
+
+
+# ── Muted sessions get MPEG-TS segments, whatever container the player asked for ──
+
+ANDROID_EXTRA = (
+    "add-transcode-target(type=videoProfile&context=all&protocol=hls&container=mkv&videoCodec=h264,hevc"
+    "&audioCodec=flac,aac,pcm,mp3,ac3,dca,eac3&subtitleCodec=ass,srt)"
+    "+add-limitation(scope=videoTranscodeTarget&scopeName=hevc&scopeType=videoCodec&context=all"
+    "&protocol=hls&type=upperBound&name=video.width&value=7680)"
+    "+add-transcode-target(type=videoProfile&context=all&protocol=dash&container=mp4&videoCodec=h264&audioCodec=aac)"
+)
+
+
+def test_an_hls_matroska_target_becomes_mpegts_with_muteable_audio():
+    out = sp.mpegts_profile_extra(ANDROID_EXTRA)
+    assert "protocol=hls&container=mpegts&videoCodec=h264,hevc&audioCodec=aac,mp3,ac3,eac3&subtitleCodec=ass,srt" in out
+    assert "container=mkv" not in out
+    assert "protocol=dash&container=mp4" in out
+    assert "add-limitation(scope=videoTranscodeTarget&scopeName=hevc" in out
+
+
+def test_a_target_with_no_muteable_audio_falls_back_to_aac():
+    out = sp.mpegts_profile_extra("add-transcode-target(type=videoProfile&protocol=hls&container=mkv&audioCodec=dca,truehd)")
+    assert out == "add-transcode-target(type=videoProfile&protocol=hls&container=mpegts&audioCodec=aac)"
+
+
+async def test_a_muted_title_asks_plex_for_mpegts_segments_in_the_query_and_the_header():
+    plex = FakePlex()
+    app = await _proxy(plex)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy") as client:
+            await client.get("/video/:/transcode/universal/decision", params={
+                "path": "/library/metadata/42", "session": SESSION, "protocol": "hls",
+                "X-Plex-Client-Profile-Extra": ANDROID_EXTRA})
+            by_query = plex.seen[-1].url.params["X-Plex-Client-Profile-Extra"]
+            await client.get("/video/:/transcode/universal/start.m3u8", params={
+                "path": "/library/metadata/42", "session": SESSION, "protocol": "hls"},
+                headers={"X-Plex-Client-Profile-Extra": ANDROID_EXTRA})
+            by_header = plex.seen[-1].headers.get_list("x-plex-client-profile-extra")
+    assert "container=mpegts" in by_query and "container=mkv" not in by_query
+    assert len(by_header) == 1 and "container=mpegts" in by_header[0]
+
+
+async def test_a_title_with_cuts_only_keeps_the_players_container():
+    plex = FakePlex()
+    policy = Policy(ranges_for=static_ranges([(5_000, 9_000)]), mutes_for=_static([]))
+    app = create_proxy_app("http://plex.test", policy, token="T", transport=httpx.MockTransport(plex))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy") as client:
+            await client.get("/video/:/transcode/universal/decision", params={
+                "path": "/library/metadata/42", "session": SESSION, "protocol": "hls",
+                "X-Plex-Client-Profile-Extra": ANDROID_EXTRA})
+    assert plex.seen[-1].url.params["X-Plex-Client-Profile-Extra"] == ANDROID_EXTRA

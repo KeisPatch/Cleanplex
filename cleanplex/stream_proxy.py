@@ -51,6 +51,40 @@ _START_PATHS = {
 # A direct file request (direct play, download) names a Plex part id. Preview thumbnails
 # (/library/parts/<id>/indexes/...) are left alone: a scrub preview is a minor leak and the
 # owner chose to keep previews (2026-11-05).
+# One directive of X-Plex-Client-Profile-Extra, e.g. add-transcode-target(type=videoProfile&...).
+_PROFILE_DIRECTIVE = re.compile(r"([a-z-]+)\(([^)]*)\)")
+# Audio codecs an MPEG-TS HLS player decodes and stream_mute can write back unchanged.
+_TS_MUTE_AUDIO = ("aac", "ac3", "eac3", "mp3")
+
+
+def mpegts_profile_extra(extra: str) -> str:
+    """Rewrite a client's HLS transcode targets to MPEG-TS segments with muteable audio.
+
+    Plex for Android asks for HLS in Matroska: a separate init header (EXT-X-MAP) plus bare
+    clusters that cannot be read, so not muted, one at a time. MPEG-TS segments stand alone.
+    Its audio list is cut to codecs TS players decode and the mute can re-encode as they are;
+    Plex transcodes anything else (DTS, TrueHD, FLAC) to one of them.
+    """
+    def fix(match: re.Match) -> str:
+        name, body = match.group(1), match.group(2)
+        if name != "add-transcode-target":
+            return match.group(0)
+        fields = body.split("&")
+        if "protocol=hls" not in fields:
+            return match.group(0)
+        out = []
+        for field in fields:
+            key, sep, value = field.partition("=")
+            if key == "container":
+                value = "mpegts"
+            elif key == "audioCodec":
+                kept = [c for c in value.split(",") if c in _TS_MUTE_AUDIO]
+                value = ",".join(kept or ["aac"])
+            out.append(f"{key}={value}" if sep else field)
+        return f"{name}({'&'.join(out)})"
+    return _PROFILE_DIRECTIVE.sub(fix, extra)
+
+
 _PART = re.compile(r"^/library/parts/(\d+)/(?!indexes/)")
 # Cached allow/deny of direct file requests per (token, rating key): players issue many range requests.
 _PART_DECISION_TTL_S = 60
@@ -825,6 +859,9 @@ def create_proxy_app(
         # httpx would otherwise ask Plex for gzip on behalf of a client that did not,
         # and raw-streaming that back would hand the client a body it cannot read.
         headers.setdefault("accept-encoding", "identity")
+        for key, value in getattr(request.state, "header_overrides", {}).items():
+            headers = {k: v for k, v in headers.items() if k.lower() != key}
+            headers[key] = value
         return headers
 
     def _playback_ids(request: Request, params: dict[str, str]) -> tuple[str, str]:
@@ -1152,6 +1189,13 @@ def create_proxy_app(
                 _, rk = _playback_ids(request, params)
                 keyframes = await _keyframes_for(rk, decision.version_id or None)
                 params.update({"directPlay": "0", "directStream": "1" if keyframes else "0"})
+                if decision.mutes:
+                    # A muted segment is rewritten on its own, which Matroska HLS fragments do not allow.
+                    if params.get("X-Plex-Client-Profile-Extra"):
+                        params["X-Plex-Client-Profile-Extra"] = mpegts_profile_extra(params["X-Plex-Client-Profile-Extra"])
+                    if request.headers.get("x-plex-client-profile-extra"):
+                        request.state.header_overrides = {"x-plex-client-profile-extra": mpegts_profile_extra(
+                            request.headers["x-plex-client-profile-extra"])}
                 if full_path in _START_PATHS:
                     session_id, rating_key = _playback_ids(request, params)
                     offset_ms = int(float(params.get("offset", "0") or 0) * 1000)
