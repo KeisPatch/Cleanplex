@@ -1,5 +1,5 @@
 import { NavLink } from 'react-router-dom'
-import { LayoutDashboard, Film, BarChart2, Settings } from 'lucide-react'
+import { LayoutDashboard, Film, BarChart2, Settings, MicOff } from 'lucide-react'
 import { Toaster } from './Toast'
 import { useT } from '../i18n'
 import HayaaBanner from './HayaaBanner'
@@ -12,6 +12,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
     { to: '/', icon: LayoutDashboard, label: t('nav_dashboard') },
     { to: '/browse', icon: Film, label: t('nav_browse') },
     { to: '/analytics', icon: BarChart2, label: t('nav_analytics') },
+    { to: '/language-review', icon: MicOff, label: t('nav_language_review') },
     { to: '/settings', icon: Settings, label: t('nav_settings') },
   ]
 

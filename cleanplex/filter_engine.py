@@ -86,6 +86,10 @@ def _matches_language(segment: dict, audio_language: str) -> bool:
 
 def _is_filtered(segment: dict, prefs: dict[str, dict]) -> bool:
     """Return True if this segment should be acted on for a viewer with these prefs."""
+    # A language line not yet placed on a word would silence a whole sentence: filtering is
+    # word-level only, so it never acts (word_align replaces it with the words it holds).
+    if segment.get("precision") in ("line", "unresolved"):
+        return False
     pref = prefs.get(segment.get("category") or "other") if prefs else None
     # A category the viewer never set filters at full strictness: enabling the
     # filter means everything is on, and loosening a category is an explicit act.

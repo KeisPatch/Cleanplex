@@ -26,6 +26,7 @@ from .routes.import_routes import router as import_router
 from .routes.events_routes import router as events_router
 from .routes.enforcement_routes import router as enforcement_router
 from .routes.setup_routes import router as setup_router
+from .routes.language_routes import router as language_router
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -90,6 +91,7 @@ def create_app() -> FastAPI:
     app.include_router(events_router)
     app.include_router(enforcement_router)
     app.include_router(setup_router)
+    app.include_router(language_router)
 
     # Serve built React frontend (if present)
     if STATIC_DIR.exists():

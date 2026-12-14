@@ -1,0 +1,330 @@
+"""Word-level timing for subtitle language hits: finds the flagged word in the audio with Whisper.
+
+The subtitle scanner only knows which line holds a listed word, and a line lasts seconds. Muting
+the line silences the whole sentence; filtering is meant to silence the word. This module takes
+each line the scanner stored (`precision='line'`), cuts the audio around it, transcribes it with
+faster-whisper (word timestamps on) and replaces the line with one segment per word found
+(`precision='word'`), padded by WORD_PAD_MS.
+
+A line Whisper cannot place goes through the fixer tiers below (centre channel, whole mix with a
+wider window, a larger model). A line no tier places becomes `precision='unresolved'` and waits in
+the review list. Enforcement only acts on word-level (or hand-placed) language segments, so a
+title's language filtering is "available" only once none of its lines is left unplaced
+(db.get_filtering_status).
+
+Whisper runs locally (CTranslate2): on the GPU when one is visible, else on the CPU with int8.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import database as db
+from . import events, plex_summary
+from .frame_extractor import _FFMPEG_BIN, _FFPROBE_BIN
+from .logger import get_logger
+
+logger = get_logger(__name__)
+
+WHISPER_DIR: Path = Path.home() / ".cleanplex" / "models" / "whisper"
+
+# Silence added each side of a word. Whisper's word times (cross-attention alignment) are good to
+# roughly a tenth of a second; this keeps the first and last consonant inside the mute without
+# reaching the neighbouring words.
+WORD_PAD_MS = 120
+
+# Audio rate Whisper expects.
+_RATE = 16_000
+
+
+@dataclass(frozen=True)
+class Tier:
+    """One attempt at placing a line's words."""
+
+    model: str
+    centre: bool  # dialogue channel only (5.1/7.1), else the whole mix
+    margin_ms: int  # audio taken before and after the cue
+
+
+# Tried in order until every flagged word of the line is found. Subtitle cues drift by up to a
+# second or two from the speech, hence the wider second window; music and effects under the
+# dialogue are why the first tier listens to the centre channel only.
+TIERS = (
+    Tier("small.en", True, 1000),
+    Tier("small.en", False, 2500),
+    Tier("medium.en", True, 2500),
+)
+
+# Whisper sometimes writes a swear censored ("f***ing", "s---"). Such a token counts as a hit
+# when a listed word the line is known to hold starts with the same letter.
+_CENSORED = re.compile(r"^([a-z])[*\-_]{2,}[a-z]*$", re.IGNORECASE)
+_WORD_CHARS = re.compile(r"[^a-z0-9'’*\-_ ]", re.IGNORECASE)
+
+_models: dict[str, object] = {}
+# threading.Lock, not asyncio.Lock: models are loaded and run inside asyncio.to_thread workers.
+_model_lock = threading.Lock()
+
+
+def _load_model(name: str):
+    """Load (once) and return a faster-whisper model; GPU when available, else CPU int8."""
+    with _model_lock:
+        model = _models.get(name)
+        if model is not None:
+            return model
+        from faster_whisper import WhisperModel  # optional dependency, imported on first use
+
+        WHISPER_DIR.mkdir(parents=True, exist_ok=True)
+        device = os.environ.get("HAYAA_WHISPER_DEVICE", "auto")
+        try:
+            model = WhisperModel(name, device=device, compute_type="auto", download_root=str(WHISPER_DIR))
+        except Exception as exc:  # a visible GPU without its CUDA libraries: fall back to the CPU
+            if device == "cpu":
+                raise
+            logger.warning("Whisper could not start on %s (%s); using the CPU", device, exc)
+            model = WhisperModel(name, device="cpu", compute_type="int8", download_root=str(WHISPER_DIR))
+        _models[name] = model
+        return model
+
+
+def available() -> bool:
+    """True when faster-whisper is installed."""
+    try:
+        import faster_whisper  # noqa: F401 — import probe only
+    except ImportError:
+        return False
+    return True
+
+
+# ── Matching ──────────────────────────────────────────────────────────────────
+
+
+def find_words(words: list[dict], pattern: re.Pattern, expected: list[str]) -> list[tuple[int, int, str]]:
+    """Return (start_ms, end_ms, matched text) for every listed word or phrase in a transcript.
+
+    *words* are Whisper's words ({"start_ms", "end_ms", "word"}), in order. A phrase ("jesus
+    christ") spans several of them and is returned from the first word's start to the last's end.
+    *expected* are the listed words the subtitle line holds; they decide whether a censored token
+    counts.
+    """
+    from .subtitle_scanner import _NOT_PROFANITY, _canonical
+
+    text = ""
+    spans: list[tuple[int, int]] = []  # character span of each word in *text*
+    for w in words:
+        token = _WORD_CHARS.sub("", w["word"]).strip()
+        if not token:
+            spans.append((len(text), len(text)))
+            continue
+        if text:
+            text += " "
+        spans.append((len(text), len(text) + len(token)))
+        text += token
+
+    found: list[tuple[int, int, str]] = []
+    used: set[int] = set()
+
+    def covering(a: int, b: int) -> list[int]:
+        return [i for i, (s, e) in enumerate(spans) if s < b and a < e]
+
+    for match in pattern.finditer(text):
+        word = _canonical(match.group(0))
+        if word in _NOT_PROFANITY:
+            continue
+        idx = covering(match.start(), match.end())
+        if not idx:
+            continue
+        used.update(idx)
+        found.append((words[idx[0]]["start_ms"], words[idx[-1]]["end_ms"], word))
+
+    initials = {e.strip().lower()[:1] for e in expected if e.strip()}
+    for i, w in enumerate(words):
+        token = w["word"].strip().strip(".,!?\"")
+        m = _CENSORED.match(token)
+        if m and i not in used and m.group(1).lower() in initials:
+            found.append((w["start_ms"], w["end_ms"], token.lower()))
+    return sorted(found)
+
+
+def expected_hits(segment: dict, pattern: re.Pattern) -> list[str]:
+    """The listed words a stored line holds, one entry per occurrence.
+
+    From the cue text when the line has it, else from its labels (lines stored before cue text
+    was kept).
+    """
+    from .subtitle_scanner import _NOT_PROFANITY, _canonical
+
+    cue = segment.get("cue_text") or ""
+    if cue:
+        hits = [_canonical(m.group(0)) for m in pattern.finditer(cue)]
+        hits = [h for h in hits if h not in _NOT_PROFANITY]
+        if hits:
+            return hits
+    return [w for w in (segment.get("labels") or "").split(",") if w.strip()]
+
+
+# ── Audio ─────────────────────────────────────────────────────────────────────
+
+
+async def choose_audio(file_path: str) -> dict | None:
+    """Pick the audio stream to listen to: the first English track, else the first track.
+
+    Returns {"pos": position among audio streams, "centre": True when it has a centre channel}.
+    """
+    proc = await asyncio.create_subprocess_exec(
+        _FFPROBE_BIN, "-v", "error", "-select_streams", "a",
+        "-show_entries", "stream=index,channels,channel_layout:stream_tags=language",
+        "-of", "json", file_path,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    out, _ = await proc.communicate()
+    if proc.returncode != 0:
+        return None
+    try:
+        streams = json.loads(out or b"{}").get("streams", [])
+    except json.JSONDecodeError:
+        return None
+    if not streams:
+        return None
+    english = [i for i, s in enumerate(streams)
+               if str((s.get("tags") or {}).get("language", "")).lower() in ("en", "eng", "english")]
+    pos = english[0] if english else 0
+    stream = streams[pos]
+    layout = str(stream.get("channel_layout") or "")
+    centre = int(stream.get("channels") or 0) >= 3 and ("5.1" in layout or "7.1" in layout or "FC" in layout
+                                                         or "3.0" in layout or "4.0" in layout)
+    return {"pos": pos, "centre": centre}
+
+
+async def read_audio(file_path: str, audio: dict, start_ms: int, end_ms: int, centre: bool):
+    """Decode [start_ms, end_ms) of the chosen track as 16 kHz mono float32 (numpy)."""
+    import numpy as np
+
+    mix = ["-af", "pan=mono|c0=FC"] if centre and audio.get("centre") else ["-ac", "1"]
+    proc = await asyncio.create_subprocess_exec(
+        _FFMPEG_BIN, "-v", "error", "-nostdin",
+        "-ss", f"{start_ms / 1000:.3f}", "-t", f"{(end_ms - start_ms) / 1000:.3f}",
+        "-i", file_path, "-map", f"0:a:{audio['pos']}", *mix, "-ar", str(_RATE),
+        "-f", "s16le", "pipe:1",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await proc.communicate()
+    if proc.returncode != 0 or not out:
+        raise RuntimeError(f"ffmpeg could not read audio: {err.decode(errors='replace')[-200:]}")
+    return np.frombuffer(out, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def transcribe(model_name: str, samples, prompt: str, offset_ms: int) -> list[dict]:
+    """Blocking: Whisper words of *samples* as {"start_ms", "end_ms", "word"} in file time."""
+    model = _load_model(model_name)
+    segments, _ = model.transcribe(
+        samples, language="en", word_timestamps=True, beam_size=5,
+        # The subtitle line steers spelling (names, slang) without forcing it.
+        initial_prompt=prompt or None, condition_on_previous_text=False, vad_filter=False,
+    )
+    words = []
+    for seg in segments:
+        for w in seg.words or ():
+            words.append({"start_ms": offset_ms + int(w.start * 1000), "end_ms": offset_ms + int(w.end * 1000),
+                          "word": w.word})
+    return words
+
+
+# ── Placing one line ──────────────────────────────────────────────────────────
+
+
+async def place_line(file_path: str, audio: dict, segment: dict, pattern: re.Pattern) -> list[tuple[int, int, str]] | None:
+    """Find a stored line's flagged words in the audio, trying each tier; None when no tier finds them all."""
+    expected = expected_hits(segment, pattern)
+    if not expected:
+        return None
+    for tier in TIERS:
+        if tier.centre and not audio.get("centre") and tier is not TIERS[0]:
+            continue  # the same as an earlier whole-mix attempt
+        start = max(0, int(segment["start_ms"]) - tier.margin_ms)
+        end = int(segment["end_ms"]) + tier.margin_ms
+        try:
+            samples = await read_audio(file_path, audio, start, end, tier.centre)
+            words = await asyncio.to_thread(transcribe, tier.model, samples, segment.get("cue_text") or "", start)
+        except Exception as exc:
+            logger.warning("Word timing failed for line at %d ms (%s): %s", segment["start_ms"], tier.model, exc)
+            continue
+        found = find_words(words, pattern, expected)
+        if len(found) >= len(expected):
+            return found
+    return None
+
+
+async def align_version(version: dict) -> tuple[int, int]:
+    """Place every stored line of one version; return (lines placed, lines left unresolved)."""
+    from .subtitle_scanner import build_pattern, load_wordlist, severity_of
+
+    lines = await db.get_line_segments(version["version_id"])
+    if not lines:
+        return 0, 0
+    audio = await choose_audio(version["file_path"])
+    if audio is None:
+        logger.warning("No readable audio for '%s'; its language lines stay unplaced", version["title"])
+        return 0, 0
+    wordlist = await load_wordlist()
+    pattern = build_pattern(wordlist)
+    placed = unresolved = 0
+    for line in lines:
+        found = await place_line(version["file_path"], audio, line, pattern)
+        if found:
+            # A censored token ("f***") has no entry of its own: it takes the line's severity.
+            words = [{"start_ms": max(0, a - WORD_PAD_MS), "end_ms": b + WORD_PAD_MS, "labels": word,
+                      "severity": line.get("severity") or "high" if _CENSORED.match(word)
+                      else severity_of(word, wordlist)}
+                     for a, b, word in found]
+            await db.resolve_line_segment(line["id"], words)
+            placed += 1
+        else:
+            await db.mark_segment_unresolved(line["id"])
+            unresolved += 1
+    events.publish("segments_changed", guid=version["plex_guid"])
+    plex_summary.refresh_soon(version["plex_guid"])
+    logger.info("Word timing for '%s': %d line(s) placed, %d left for review", version["title"], placed, unresolved)
+    return placed, unresolved
+
+
+# ── Background worker ─────────────────────────────────────────────────────────
+# One worker, like the subtitle scanner's: Whisper is the heaviest thing here after the video scan,
+# and lines are cheap enough (a few seconds of audio each) that one at a time keeps up.
+_worker: asyncio.Task | None = None
+_wake = False
+
+
+def schedule() -> None:
+    """Make sure the worker runs; it drains every version with unplaced lines, then exits."""
+    global _worker, _wake
+    if not available():
+        return
+    _wake = True
+    if _worker is None or _worker.done():
+        _worker = asyncio.get_running_loop().create_task(_drain(), name="word-align")
+
+
+async def _drain() -> None:
+    global _wake
+    while _wake:
+        _wake = False
+        # Bounded batch per round; a round that placed nothing new stops (no tight loop on failures).
+        for version in await db.get_versions_needing_alignment(limit=50):
+            _wake = True
+            try:
+                await align_version(version)
+            except Exception as exc:  # one unreadable file must not stop the rest
+                logger.warning("Word timing failed for '%s': %s", version.get("title"), exc)
+                await db.mark_version_lines_unresolved(version["version_id"])
+
+
+async def wait_until_idle() -> None:
+    """Return once the worker has nothing left to do."""
+    while _worker is not None and not _worker.done():
+        await asyncio.wait({_worker})

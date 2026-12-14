@@ -518,3 +518,71 @@ async def test_a_title_with_cuts_only_keeps_the_players_container():
                 "path": "/library/metadata/42", "session": SESSION, "protocol": "hls",
                 "X-Plex-Client-Profile-Extra": ANDROID_EXTRA})
     assert plex.seen[-1].url.params["X-Plex-Client-Profile-Extra"] == ANDROID_EXTRA
+
+
+async def _write_out(src, dst, windows, **kwargs):
+    dst.write_bytes(src.read_bytes())
+
+
+async def test_a_muted_segment_is_placed_by_its_audio_and_muted_on_the_word():
+    """Copied segments start on keyframes seconds from their nominal time: the measured start wins."""
+    app = await _proxy(FakePlex(b"\x47" * 188 * 10))
+    mute = AsyncMock(side_effect=_write_out)
+    locate = AsyncMock(return_value=6.5)  # the segment's audio really starts at film time 6.5 s
+    with patch.object(sp, "_source_audio", AsyncMock(return_value=("/m/film.mkv", 0))), \
+            patch.object(stream_mute, "locate", locate), patch.object(stream_mute, "mute_segment", mute):
+        async with app.router.lifespan_context(app):
+            client, _ = await _started(app)
+            resp = await client.get(f"{BASE}/00001-hayaa.ts")
+            await client.aclose()
+
+    assert resp.status_code == 200
+    assert locate.await_args.args[1:4] == ("/m/film.mkv", 0, 5.0)
+    windows = mute.await_args.args[2]
+    assert windows == [(0.5, 2.5)]
+    assert mute.await_args.kwargs == {"from_audio": True}
+
+
+async def test_without_a_match_the_cautious_nominal_windows_are_kept():
+    app = await _proxy(FakePlex(b"\x47" * 188 * 10))
+    mute = AsyncMock(side_effect=_write_out)
+    with patch.object(sp, "_source_audio", AsyncMock(return_value=("/m/film.mkv", 0))), \
+            patch.object(stream_mute, "locate", AsyncMock(return_value=None)), \
+            patch.object(stream_mute, "mute_segment", mute):
+        async with app.router.lifespan_context(app):
+            client, _ = await _started(app)
+            await client.get(f"{BASE}/00001-hayaa.ts")
+            await client.aclose()
+
+    assert mute.await_args.args[2] == [(2.0, 4.0)]
+    assert mute.await_args.kwargs == {"from_audio": False}
+
+
+async def test_a_word_placed_by_word_timing_is_muted_without_extra_padding(setup_db):
+    vid = await _title_with_language_and_nudity()
+    async with db.get_connection() as conn:
+        await conn.execute("UPDATE segments SET precision='word' WHERE category='language'")
+        await conn.commit()
+    assert await sp.eligible_mutes()("42", "viewer", vid) == [(2_049_234, 2_052_578)]
+
+
+async def test_a_language_line_not_placed_on_a_word_is_not_muted(setup_db):
+    vid = await _title_with_language_and_nudity()
+    async with db.get_connection() as conn:
+        await conn.execute("UPDATE segments SET precision='line' WHERE category='language'")
+        await conn.commit()
+    assert await sp.eligible_mutes()("42", "viewer", vid) == []
+
+
+@needs_ffmpeg
+async def test_locate_finds_a_reencoded_segments_film_time(tmp_path):
+    """A 2 s AAC segment cut from 11.3 s of a 30 s source is placed within a few milliseconds."""
+    source, segment = tmp_path / "film.mkv", tmp_path / "seg.ts"
+    subprocess.run([stream_mute._FFMPEG_BIN, "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "anoisesrc=d=30:c=pink:r=48000:a=0.3", "-c:a", "flac", str(source)], check=True)
+    subprocess.run([stream_mute._FFMPEG_BIN, "-v", "error", "-y", "-ss", "11.3", "-t", "2", "-i", str(source),
+                    "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-f", "mpegts", str(segment)], check=True)
+
+    found = await stream_mute.locate(segment, str(source), 0, nominal_s=10.0, search_s=12.0)
+
+    assert found is not None and abs(found - 11.3) < 0.03

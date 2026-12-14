@@ -297,8 +297,8 @@ Cleanplex imports skip files but never exports segments, so its detections and s
 
 ## Profanity Filtering
 
-Subtitles are scanned against a configurable wordlist and matching lines become **muted** segments —
-no frames, no inference, seconds per title. Matching uses word boundaries with suffix handling, so
+Subtitles are scanned against a configurable wordlist, and the word itself is then found in the
+audio, so only the word is **muted**, not the sentence around it. Matching uses word boundaries with suffix handling, so
 "shitting" is caught while "classic" is not. Entries may be phrases ("oh my god"), matched across
 any run of spaces or line breaks.
 
@@ -330,6 +330,26 @@ The English source is chosen in this order:
 A rescan replaces only the language segments the subtitle scan made. Imported skip files, detector
 segments, and subtitle segments you marked as false positives or relabeled are kept. On start,
 titles scanned before this existed get their subtitle scan once.
+
+### Word timing
+
+A subtitle line only says which line holds a listed word, and a line lasts seconds. Each flagged
+line is therefore a pointer, never muted itself: a background job cuts the audio around it and
+transcribes it locally with Whisper (faster-whisper, word timestamps; the GPU when one is visible,
+else the CPU), and replaces the line with one mute per word found, padded by 0.12 s. A line it cannot
+place is tried again on the whole mix with a wider window, then with a larger model. What is left
+goes to **Word review** (sidebar): play the line, mark where the word starts and ends, and save, or
+dismiss it as not a swear. Models download on first use to `~/.cleanplex/models/whisper`
+(`HAYAA_WHISPER_DEVICE=cpu|cuda|auto`, default auto).
+
+A title's language filtering is **available** once its video and subtitles are scanned and none of
+its flagged lines is left unplaced; `GET /api/language/filtering-status?rating_keys=…` answers this
+per Plex rating key (a show key covers every episode). Until then a filtered viewer still plays the
+title, with nudity cuts but no language mutes, since a line-long mute is not filtering.
+
+When a muted HLS segment is served, its audio is matched against the source file's audio to find
+the film time it really starts at (copied segments start on keyframes, which can be ten seconds
+apart), so the silence lands on the word whether the video is copied or re-encoded.
 
 Because the timings come from one audio track, these segments are tagged with that track's language
 and only fire when it is the one playing; a dubbed track is left alone rather than muted in the

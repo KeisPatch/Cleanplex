@@ -30,7 +30,7 @@ from .hayaa_verify import hayaa_verify_loop
 from .web.app import create_app
 from . import stream_proxy
 from .bg_jobs import recover_stale_jobs
-from . import subtitle_scanner
+from . import subtitle_scanner, word_align
 
 DATA_DIR = Path(os.environ.get("CLEANPLEX_DATA", Path.home() / ".cleanplex"))
 logger = get_logger(__name__)
@@ -114,6 +114,11 @@ async def _amain() -> None:
         await subtitle_scanner.backfill_scanned_titles()
     except Exception as exc:
         logger.warning("Subtitle backfill could not start: %s", exc)
+    # Language lines waiting for word timing (including every line stored before it existed).
+    try:
+        word_align.schedule()
+    except Exception as exc:
+        logger.warning("Word timing could not start: %s", exc)
 
     if config.is_configured():
         client = plex_mod.init_client(config.plex_url, config.plex_token)

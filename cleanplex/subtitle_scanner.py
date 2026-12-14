@@ -6,7 +6,8 @@ minutes. VideoSkip uses the same approach for its Exchange files, which is why
 imported `.skp` profanity cues line up with what this produces.
 
 Mute, not skip: a spoken word lasts under a second, and seeking around it would
-be both jarring and imprecise.
+be both jarring and imprecise. What this module stores is the line that holds the
+word; word_align then finds the word itself in the audio.
 """
 
 from __future__ import annotations
@@ -24,14 +25,13 @@ from .importers._common import SEVERITY_RANK
 
 logger = get_logger(__name__)
 
-# Padding around a subtitle cue. Subtitle timings lead the audio slightly and a
-# word can run past its cue, so a small cushion each side is the difference
-# between muting the word and muting the silence next to it.
-PAD_MS = 150
-
-# Hits closer together than this are merged: a burst of profanity would otherwise
-# produce a stutter of separate mute/restore commands.
-MERGE_GAP_MS = 1000
+# segments.precision of a language hit: 'line' is the subtitle cue holding the word (never acted on),
+# 'word' the word placed in the audio by word_align, 'manual' placed by hand in the review list,
+# 'unresolved' a line no tier of word_align could place.
+PRECISION_LINE = "line"
+PRECISION_WORD = "word"
+PRECISION_MANUAL = "manual"
+PRECISION_UNRESOLVED = "unresolved"
 
 # Sidecar subtitle extensions, most preferred first.
 _SIDECAR_SUFFIXES = (".srt", ".vtt")
@@ -155,14 +155,29 @@ def parse_subtitles(text: str) -> list[dict]:
     return cues
 
 
+def severity_of(word: str, severities: dict[str, str] | None) -> str:
+    """Severity of one matched word or phrase ("fucking" -> the entry "fuck"); high when unknown."""
+    if not severities:
+        return "high"
+    canon = _canonical(word)
+    for entry, sev in sorted(severities.items(), key=lambda kv: -len(kv[0])):
+        if entry and entry.strip() and build_pattern([entry]).fullmatch(canon):
+            return sev
+    return "high"
+
+
 def find_hits(
     cues: list[dict],
     pattern: re.Pattern,
     severities: dict[str, str] | None = None,
 ) -> list[dict]:
-    """Return padded, merged language segments for cues containing listed words.
+    """Return one language line (precision 'line') for every cue containing listed words.
 
-    *severities* maps each entry to its severity; a cue takes the highest among the entries
+    A line is only a pointer: word_align finds each word inside it in the audio and replaces it
+    with word-level segments, and enforcement never acts on a line itself. So cues are neither
+    padded nor merged; each keeps its own text (cue_text) for Whisper to check against.
+
+    *severities* maps each entry to its severity; a line takes the highest among the entries
     it matched. Without it (or for an entry it lacks) every hit is high.
     """
     # One regex per entry, longest first, to tell which entry a match came from: phrases
@@ -189,31 +204,18 @@ def find_hits(
         if not found:
             continue
         hits.append({
-            "start_ms": max(0, cue["start_ms"] - PAD_MS),
-            "end_ms": cue["end_ms"] + PAD_MS,
+            "start_ms": cue["start_ms"],
+            "end_ms": cue["end_ms"],
             "category": "language",
             "severity": severity,
             "action": "mute",
             "channel": "audio",
             "labels": ",".join(found),
             "confidence": 1.0,
+            "precision": PRECISION_LINE,
+            "cue_text": cue["text"],
         })
-
-    # Merge only hits of the same severity: a mild word next to a strong one stays its own
-    # segment, or a viewer whose level allows the mild word would hear it muted anyway.
-    merged: list[dict] = []
-    last: dict[str, dict] = {}
-    for hit in sorted(hits, key=lambda h: h["start_ms"]):
-        prev = last.get(hit["severity"])
-        if prev is not None and hit["start_ms"] - prev["end_ms"] <= MERGE_GAP_MS:
-            prev["end_ms"] = max(prev["end_ms"], hit["end_ms"])
-            # Keep every matched word so the segment explains itself in the UI.
-            existing = prev["labels"].split(",")
-            prev["labels"] = ",".join(existing + [w for w in hit["labels"].split(",") if w not in existing])
-        else:
-            merged.append(hit)
-            last[hit["severity"]] = hit
-    return merged
+    return hits
 
 
 def _sidecar_rank(media_stem: str, name: str) -> tuple[int, int] | None:
@@ -416,7 +418,9 @@ async def scan_title(
     if not segments:
         logger.info("No listed words found in subtitles for '%s'", title)
     else:
-        logger.info("Found %d language segment(s) in '%s'", count, title)
+        logger.info("Found %d language line(s) in '%s'; queued for word timing", count, title)
+        from . import word_align
+        word_align.schedule()
     return count
 
 

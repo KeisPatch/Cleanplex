@@ -56,7 +56,8 @@ async def probe(path: Path) -> dict:
     """
     raw = await _run(
         _FFPROBE_BIN, "-v", "error", "-of", "json", "-show_programs",
-        "-show_entries", "format=start_time:stream=index,id,codec_type,codec_name,sample_rate,channels,bit_rate"
+        "-show_entries", "format=start_time:stream=index,id,codec_type,codec_name,sample_rate,channels,bit_rate,"
+        "start_time"
         ":program=program_id,pmt_pid",
         str(path),
     )
@@ -64,7 +65,8 @@ async def probe(path: Path) -> dict:
     programs = data.get("programs") or []
     audio = [
         {"index": s["index"], "codec": s.get("codec_name", ""), "rate": s.get("sample_rate"),
-         "channels": s.get("channels"), "bit_rate": s.get("bit_rate")}
+         "channels": s.get("channels"), "bit_rate": s.get("bit_rate"),
+         "start": float(s["start_time"]) if s.get("start_time") not in (None, "N/A") else None}
         for s in data.get("streams", []) if s.get("codec_type") == "audio"
     ]
     pids = [int(str(s["id"]), 0) if s.get("id") else None for s in data.get("streams", [])]
@@ -79,11 +81,77 @@ def volume_filter(windows: list[Window], start_s: float) -> str:
     return f"volume=enable='{terms}':volume=0"
 
 
-async def mute_segment(src: Path, dst: Path, windows: list[Window]) -> None:
+# ── Finding where a segment really starts ─────────────────────────────────────
+# In copy mode Plex cuts segments on the file's keyframes, which can be ten seconds apart, so a
+# segment's nominal time (the sum of EXTINF durations) can be seconds away from the film time it
+# really holds. Muting a word needs the real one: the segment's own audio is matched against the
+# source file's audio around the nominal time, which gives its start to the sample.
+_LOCATE_RATE = 8_000
+_LOCATE_MAX_S = 6.0  # of the segment's audio used for matching
+# Normalised cross-correlation the best match must reach. Plex's audio is a re-encode (often a
+# downmix) of the source, which still matches at 0.8 and above; music or silence can fall short,
+# and then the caller falls back to the cautious nominal windows.
+_LOCATE_MIN_SCORE = 0.6
+
+
+async def _pcm(*args: str):
+    import numpy as np
+
+    out = await _run(_FFMPEG_BIN, "-v", "error", "-nostdin", *args, "-ac", "1", "-ar", str(_LOCATE_RATE),
+                     "-f", "s16le", "pipe:1")
+    return np.frombuffer(out, dtype=np.int16).astype(np.float64)
+
+
+def best_offset(needle, haystack) -> tuple[int, float]:
+    """Lag (samples) where *needle* best matches inside *haystack*, and its normalised correlation."""
+    import numpy as np
+
+    n, m = len(needle), len(haystack)
+    if n == 0 or m < n:
+        return 0, 0.0
+    needle = needle - needle.mean()
+    norm = float(np.sqrt((needle ** 2).sum()))
+    if norm == 0:
+        return 0, 0.0
+    size = 1 << (n + m - 1).bit_length()
+    corr = np.fft.irfft(np.fft.rfft(haystack, size) * np.conj(np.fft.rfft(needle, size)), size)[: m - n + 1]
+    # Each window's energy, minus its mean, from running sums: O(m), no per-lag loop.
+    c1 = np.concatenate(([0.0], np.cumsum(haystack)))
+    c2 = np.concatenate(([0.0], np.cumsum(haystack ** 2)))
+    sums, sq = c1[n:] - c1[:-n], c2[n:] - c2[:-n]
+    energy = np.sqrt(np.maximum(sq - sums ** 2 / n, 1e-9))
+    score = corr / (energy * norm)
+    lag = int(np.argmax(score))
+    return lag, float(score[lag])
+
+
+async def locate(segment: Path, source: str, audio_pos: int, nominal_s: float, search_s: float) -> float | None:
+    """Film time (s) of the first audio sample of *segment*, or None when its audio cannot be matched.
+
+    The source's track *audio_pos* is read from *search_s* before to *search_s* after *nominal_s*.
+    """
+    try:
+        needle = await _pcm("-i", str(segment), "-map", "0:a:0", "-t", f"{_LOCATE_MAX_S:.1f}")
+        start = max(0.0, nominal_s - search_s)
+        haystack = await _pcm("-ss", f"{start:.3f}", "-t", f"{2 * search_s + _LOCATE_MAX_S:.3f}",
+                              "-i", source, "-map", f"0:a:{audio_pos}")
+    except MuteError as exc:
+        logger.warning("Could not read audio to place a segment: %s", exc)
+        return None
+    lag, score = await asyncio.to_thread(best_offset, needle, haystack)
+    if score < _LOCATE_MIN_SCORE:
+        logger.info("Segment audio near %.1f s did not match the source (score %.2f)", nominal_s, score)
+        return None
+    return start + lag / _LOCATE_RATE
+
+
+async def mute_segment(src: Path, dst: Path, windows: list[Window], *, from_audio: bool = False) -> None:
     """Write *src* to *dst* with its audio silent inside *windows*; the video is copied.
 
-    Raises MuteError when the segment cannot be read, has an audio codec that cannot be
-    written back, or ffmpeg fails. A segment without audio is copied as is.
+    *windows* are seconds from the segment's first timestamp, or from its first audio sample when
+    *from_audio* (windows measured by locate). Raises MuteError when the segment cannot be read,
+    has an audio codec that cannot be written back, or ffmpeg fails. A segment without audio is
+    copied as is.
     """
     async with _SLOTS:
         info = await probe(src)
@@ -115,6 +183,9 @@ async def mute_segment(src: Path, dst: Path, windows: list[Window]) -> None:
             args += ["-mpegts_pmt_start_pid", str(program["pmt_pid"])]
         # muxdelay/muxpreload 0: the muxer must not push timestamps later, or the segment would
         # no longer line up with the ones Plex serves around it.
-        args += ["-af", volume_filter(windows, info["start"]), "-muxdelay", "0", "-muxpreload", "0",
+        base = info["start"]
+        if from_audio and info["audio"][0].get("start") is not None:
+            base = info["audio"][0]["start"]
+        args += ["-af", volume_filter(windows, base), "-muxdelay", "0", "-muxpreload", "0",
                  "-f", "mpegts", str(dst)]
         await _run(*args)

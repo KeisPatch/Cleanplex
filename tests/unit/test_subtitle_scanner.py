@@ -61,13 +61,15 @@ def test_parse_returns_empty_for_non_subtitle_text():
 
 # ── Word matching ──────────────────────────────────────────────────────────────
 
-def test_listed_word_produces_a_padded_mute_segment():
+def test_listed_word_produces_an_unpadded_line_for_word_timing():
     pattern = ss.build_pattern(["bastard"])
     hits = ss.find_hits(ss.parse_subtitles(SRT), pattern)
 
     assert len(hits) == 1
-    assert hits[0]["start_ms"] == 20000 - ss.PAD_MS
-    assert hits[0]["end_ms"] == 21500 + ss.PAD_MS
+    assert hits[0]["start_ms"] == 20000
+    assert hits[0]["end_ms"] == 21500
+    assert hits[0]["precision"] == ss.PRECISION_LINE
+    assert "bastard" in hits[0]["cue_text"].lower()
     assert hits[0]["action"] == "mute"
     assert hits[0]["category"] == "language"
     assert hits[0]["channel"] == "audio"
@@ -111,7 +113,7 @@ def test_clean_subtitles_produce_no_segments():
 
 # ── Merging ────────────────────────────────────────────────────────────────────
 
-def test_nearby_hits_merge_into_one_segment():
+def test_nearby_hits_stay_separate_lines_so_each_is_timed_on_its_own():
     pattern = ss.build_pattern(["damn", "hell"])
     text = (
         "00:00:10,000 --> 00:00:10,500\nDamn.\n\n"
@@ -119,10 +121,8 @@ def test_nearby_hits_merge_into_one_segment():
     )
     hits = ss.find_hits(ss.parse_subtitles(text), pattern)
 
-    assert len(hits) == 1
-    assert hits[0]["start_ms"] == 10000 - ss.PAD_MS
-    assert hits[0]["end_ms"] == 11500 + ss.PAD_MS
-    assert set(hits[0]["labels"].split(",")) == {"damn", "hell"}
+    assert [(h["start_ms"], h["end_ms"], h["labels"]) for h in hits] == [
+        (10000, 10500, "damn"), (11000, 11500, "hell")]
 
 
 def test_distant_hits_stay_separate():
@@ -297,7 +297,8 @@ def test_nearby_hits_of_different_severity_stay_separate():
 
 
 def _muted_at(line: str) -> set[int]:
-    hits = _default_hits(_cue(line))
+    # As word_align leaves them: the same hits, placed on the word.
+    hits = [{**h, "precision": ss.PRECISION_WORD} for h in _default_hits(_cue(line))]
     return {
         level for level in range(5)
         if any(filter_engine._is_filtered(h, {"language": {"level": level, "action": ""}}) for h in hits)
@@ -641,3 +642,19 @@ async def test_rescan_folder_checks_do_not_block_the_event_loop(setup_db, tmp_pa
     assert rescanned == 1
     assert threading.get_ident() not in lookup_threads
     assert max(gaps) < 0.25
+
+
+def test_a_line_not_yet_placed_on_a_word_never_mutes():
+    hits = _default_hits(_cue("Fuck."))
+    prefs = {"language": {"level": 4, "action": ""}}
+
+    assert not any(filter_engine._is_filtered(h, prefs) for h in hits)
+    assert not filter_engine._is_filtered({**hits[0], "precision": ss.PRECISION_UNRESOLVED}, prefs)
+    assert filter_engine._is_filtered({**hits[0], "precision": ss.PRECISION_MANUAL}, prefs)
+
+
+def test_severity_of_a_suffixed_word_comes_from_its_entry():
+    assert ss.severity_of("fucking", ss.DEFAULT_WORDLIST) == "high"
+    assert ss.severity_of("damned", ss.DEFAULT_WORDLIST) == "low"
+    assert ss.severity_of("jesus christ", ss.DEFAULT_WORDLIST) == "medium"
+    assert ss.severity_of("whatever", {}) == "high"

@@ -628,6 +628,16 @@ async def init_db() -> None:
             # (ABUSE_RESISTANCE §7), so a pulled segment takes its labels from this server's scan.
             "ALTER TABLE hayaa_claims ADD COLUMN verify_labels TEXT DEFAULT ''",
             "CREATE INDEX IF NOT EXISTS idx_scan_jobs_queue ON scan_jobs(status, queue_pos)",
+            # Word-level language filtering: a subtitle hit is first a 'line' (the cue holding the word,
+            # never acted on), then 'word' once word_align places it in the audio, 'manual' when placed
+            # in the review list, or 'unresolved' when no tier could. '' for every other segment.
+            "ALTER TABLE segments ADD COLUMN precision TEXT DEFAULT ''",
+            # The subtitle line a 'line' segment came from, so word_align knows which words to look for.
+            "ALTER TABLE segments ADD COLUMN cue_text TEXT DEFAULT ''",
+            # Subtitle hits stored before word timing were whole padded lines: they stop acting until
+            # placed. Idempotent: new subtitle rows always carry a precision.
+            "UPDATE segments SET precision='line' WHERE source='subtitles' AND COALESCE(precision, '')=''",
+            "CREATE INDEX IF NOT EXISTS idx_segments_precision ON segments(precision)",
         ]
         for stmt in migrations:
             try:
@@ -2009,8 +2019,9 @@ async def replace_subtitle_segments(
                 "SELECT id FROM title_versions WHERE plex_guid=? ORDER BY id LIMIT 1", (plex_guid,)
             )).fetchone()
             vid = int(vrow["id"]) if vrow else 0
+        # A word placed by hand in the review list is a user verdict too.
         touched = (
-            "(COALESCE(false_positive, 0) = ? OR id IN "
+            "(COALESCE(false_positive, 0) = ? OR precision = 'manual' OR id IN "
             "(SELECT segment_id FROM segment_feedback WHERE segment_id IS NOT NULL))"
         )
         await conn.execute(
@@ -2029,17 +2040,186 @@ async def replace_subtitle_segments(
         ]
         await conn.executemany(
             "INSERT INTO segments(plex_guid, version_id, title, start_ms, end_ms, confidence, "
-            "labels, category, severity, action, channel, language, source) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'subtitles')",
+            "labels, category, severity, action, channel, language, source, precision, cue_text) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'subtitles',?,?)",
             [
                 (plex_guid, vid, title, s["start_ms"], s["end_ms"], s.get("confidence", 1.0),
                  s.get("labels", ""), s.get("category", "other"), s.get("severity", "high"),
-                 s.get("action", "skip"), s.get("channel", "both"), s.get("language", ""))
+                 s.get("action", "skip"), s.get("channel", "both"), s.get("language", ""),
+                 s.get("precision", PRECISION_LINE), s.get("cue_text", ""))
                 for s in fresh
             ],
         )
         await conn.commit()
         return len(fresh)
+
+
+# segments.precision values for language hits (see subtitle_scanner and word_align).
+PRECISION_LINE = "line"
+PRECISION_WORD = "word"
+PRECISION_MANUAL = "manual"
+PRECISION_UNRESOLVED = "unresolved"
+# Language hits that are not placed on a word: they never act, and they keep a title's filtering
+# from counting as available.
+UNPLACED = (PRECISION_LINE, PRECISION_UNRESOLVED)
+
+
+async def get_versions_needing_alignment(limit: int = 50) -> list[dict]:
+    """Return versions with active 'line' segments waiting for word timing, oldest version first.
+
+    Rows: {plex_guid, version_id, title, file_path}. Versions without a file path are skipped.
+    """
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(
+            "SELECT tv.plex_guid, tv.id AS version_id, COALESCE(sj.title, '') AS title, tv.file_path "
+            "FROM title_versions tv JOIN scan_jobs sj ON sj.plex_guid = tv.plex_guid "
+            "WHERE tv.file_path != '' AND EXISTS (SELECT 1 FROM segments s WHERE s.version_id = tv.id "
+            f"AND s.precision = ? AND {_ACTIVE_S}) ORDER BY tv.id LIMIT ?",
+            (PRECISION_LINE, limit),
+        )
+        return [dict(r) for r in rows]
+
+
+async def get_line_segments(version_id: int) -> list[dict]:
+    """Return a version's active 'line' segments (subtitle cues not yet placed on a word), by start."""
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(
+            f"SELECT * FROM segments WHERE version_id=? AND precision=? AND {_ACTIVE} ORDER BY start_ms",
+            (version_id, PRECISION_LINE),
+        )
+        return [dict(r) for r in rows]
+
+
+async def resolve_line_segment(segment_id: int, words: list[dict]) -> int:
+    """Replace a 'line' segment with word-level segments; return how many were inserted.
+
+    Each of *words* is {start_ms, end_ms, labels, severity}; every other field is copied from the
+    line. One transaction, so a reader sees the line or its words, never both or neither. A line
+    that is gone (rescanned meanwhile) inserts nothing.
+    """
+    async with get_connection() as conn:
+        line = await (await conn.execute("SELECT * FROM segments WHERE id=?", (segment_id,))).fetchone()
+        if line is None:
+            return 0
+        line = dict(line)
+        await conn.executemany(
+            "INSERT INTO segments(plex_guid, version_id, title, start_ms, end_ms, confidence, labels, category, "
+            "severity, action, channel, language, source, precision, cue_text) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                (line["plex_guid"], line["version_id"], line["title"], int(w["start_ms"]), int(w["end_ms"]),
+                 line["confidence"], w.get("labels") or line["labels"], line["category"],
+                 w.get("severity") or line["severity"], line["action"], line["channel"], line["language"],
+                 line["source"], PRECISION_WORD, line["cue_text"])
+                for w in words
+            ],
+        )
+        await conn.execute("DELETE FROM segments WHERE id=?", (segment_id,))
+        await conn.commit()
+        return len(words)
+
+
+async def mark_segment_unresolved(segment_id: int) -> None:
+    """Mark a 'line' segment as one word timing could not place; it waits in the review list."""
+    async with get_connection() as conn:
+        await conn.execute(
+            "UPDATE segments SET precision=? WHERE id=? AND precision=?",
+            (PRECISION_UNRESOLVED, segment_id, PRECISION_LINE),
+        )
+        await conn.commit()
+
+
+async def mark_version_lines_unresolved(version_id: int) -> int:
+    """Mark every 'line' segment of a version unresolved (its file could not be read); return how many."""
+    async with get_connection() as conn:
+        cur = await conn.execute(
+            "UPDATE segments SET precision=? WHERE version_id=? AND precision=?",
+            (PRECISION_UNRESOLVED, version_id, PRECISION_LINE),
+        )
+        await conn.commit()
+        return cur.rowcount
+
+
+async def retry_unresolved_lines(segment_ids: list[int] | None = None) -> int:
+    """Put unresolved segments (all, or the given ids) back as 'line' for word timing; return how many."""
+    async with get_connection() as conn:
+        if segment_ids:
+            cur = await conn.execute(
+                f"UPDATE segments SET precision=? WHERE precision=? AND id IN ({','.join('?' * len(segment_ids))})",
+                (PRECISION_LINE, PRECISION_UNRESOLVED, *segment_ids),
+            )
+        else:
+            cur = await conn.execute(
+                "UPDATE segments SET precision=? WHERE precision=?", (PRECISION_LINE, PRECISION_UNRESOLVED)
+            )
+        await conn.commit()
+        return cur.rowcount
+
+
+async def get_unresolved_lines(limit: int = 200, offset: int = 0) -> list[dict]:
+    """Return active unresolved language lines for the review list, by title then time.
+
+    Rows: {id, plex_guid, version_id, title, start_ms, end_ms, labels, severity, cue_text}.
+    """
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(
+            "SELECT id, plex_guid, version_id, title, start_ms, end_ms, labels, severity, cue_text "
+            f"FROM segments WHERE precision=? AND {_ACTIVE} ORDER BY title, start_ms LIMIT ? OFFSET ?",
+            (PRECISION_UNRESOLVED, limit, offset),
+        )
+        return [dict(r) for r in rows]
+
+
+async def count_unresolved_lines() -> int:
+    """Return how many active language lines wait in the review list."""
+    async with get_connection() as conn:
+        row = await (await conn.execute(
+            f"SELECT COUNT(*) FROM segments WHERE precision=? AND {_ACTIVE}", (PRECISION_UNRESOLVED,)
+        )).fetchone()
+        return int(row[0])
+
+
+async def place_segment_manually(segment_id: int, start_ms: int, end_ms: int) -> bool:
+    """Set an unplaced language segment's word times by hand (precision 'manual'); False if not found."""
+    async with get_connection() as conn:
+        cur = await conn.execute(
+            f"UPDATE segments SET start_ms=?, end_ms=?, precision=? WHERE id=? AND precision IN (?, ?)",
+            (start_ms, end_ms, PRECISION_MANUAL, segment_id, *UNPLACED),
+        )
+        await conn.commit()
+        return cur.rowcount > 0
+
+
+async def get_filtering_status(rating_keys: list[str]) -> dict[str, bool]:
+    """Return {rating_key: filtering available} for movie, episode or show rating keys.
+
+    A title's filtering is available when a version of it finished its video scan, its English
+    subtitles were scanned, and none of its language hits is left unplaced (line or unresolved).
+    A show is available when every episode Hayaa knows of is. An unknown key is not available.
+    """
+    keys = [str(k) for k in rating_keys if k]
+    if not keys:
+        return {}
+    marks = ",".join("?" * len(keys))
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(
+            "SELECT j.rating_key AS rk, COALESCE(j.show_rating_key, '') AS srk, "
+            "EXISTS (SELECT 1 FROM title_versions tv WHERE tv.plex_guid = j.plex_guid AND tv.status = 'done') AS scanned, "
+            "EXISTS (SELECT 1 FROM subtitle_scan_state st WHERE st.plex_guid = j.plex_guid "
+            "AND st.status = 'scanned') AS subtitles, "
+            "EXISTS (SELECT 1 FROM segments s WHERE s.plex_guid = j.plex_guid AND s.precision IN (?, ?) "
+            f"AND {_ACTIVE_S}) AS unplaced "
+            f"FROM scan_jobs j WHERE COALESCE(j.ignored, 0) = 0 AND (j.rating_key IN ({marks}) "
+            f"OR j.show_rating_key IN ({marks}))",
+            (*UNPLACED, *keys, *keys),
+        )
+    status: dict[str, bool] = {}
+    for r in rows:
+        ok = bool(r["scanned"] and r["subtitles"] and not r["unplaced"])
+        for key in (r["rk"], r["srk"]):
+            if key in keys:
+                status[key] = status.get(key, True) and ok
+    return {k: status.get(k, False) for k in keys}
 
 
 async def get_versions_missing_subtitle_scan(limit: int = 500) -> list[dict]:
@@ -2359,15 +2539,16 @@ async def get_detection_accuracy() -> list[dict]:
 
 
 async def get_active_segments_for_rating_key(rating_key: str) -> list[dict]:
-    """Return the title's active segments (id, plex_guid, title, start_ms, end_ms, category, severity, action), by start.
+    """Return the title's active segments (id, plex_guid, title, start_ms, end_ms, category, severity, action,
+    precision), by start.
 
     Active means not marked a false positive. Every action is returned because a user's
     own action override can turn a mute into a skip. Empty for an unknown rating key.
     """
     async with get_connection() as conn:
         rows = await conn.execute_fetchall(
-            "SELECT s.id, s.plex_guid, j.title, s.start_ms, s.end_ms, s.category, s.severity, s.action "
-            "FROM segments s JOIN scan_jobs j ON j.plex_guid = s.plex_guid "
+            "SELECT s.id, s.plex_guid, j.title, s.start_ms, s.end_ms, s.category, s.severity, s.action, "
+            "s.precision FROM segments s JOIN scan_jobs j ON j.plex_guid = s.plex_guid "
             f"WHERE j.rating_key = ? AND {_ACTIVE_S} ORDER BY s.start_ms",
             (rating_key,),
         )

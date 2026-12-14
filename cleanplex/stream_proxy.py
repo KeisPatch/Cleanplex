@@ -106,11 +106,43 @@ _PLACEHOLDER_MAX_BYTES = 2 * 188
 _PLACEHOLDER_RETRIES = 20
 _PLACEHOLDER_WAIT_S = 0.5
 _MUTED_URI = re.compile(r"(\d+)\.ts(?=$|\?)")
-# Mute ranges come from subtitle cue times, which are close but not exact; a little padding
-# keeps the first and last syllable inside the silence.
+# Padding for mutes whose timing came from an imported file rather than word timing: close but not
+# exact, so a little padding keeps the first and last syllable inside the silence.
 MUTE_PAD_MS = 500
 # Headers that describe one hop, not the message; they must not be copied through.
 _HOP_BY_HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "host"}
+
+
+# How far from its nominal time a muted segment's real start is searched for. Copied segments start
+# on a source keyframe, and keyframes can be ten seconds apart; re-encoded ones start on time.
+LOCATE_SEARCH_COPY_S = 12.0
+LOCATE_SEARCH_S = 3.0
+# No HLS segment from Plex is longer than this; mutes past it cannot fall inside one.
+_LONGEST_SEGMENT_S = 30.0
+_source_cache: dict[int, tuple[str, int] | None] = {}
+
+
+async def _source_audio(version_id: int) -> tuple[str, int] | None:
+    """(file path, audio stream position) of a version, to place muted segments against; cached."""
+    if not version_id:
+        return None
+    if version_id in _source_cache:
+        return _source_cache[version_id]
+    found = None
+    try:
+        from . import database as db
+        from .word_align import choose_audio
+
+        version = await db.get_title_version(version_id)
+        if version and version.get("file_path"):
+            audio = await choose_audio(version["file_path"])
+            if audio is not None:
+                found = (version["file_path"], audio["pos"])
+    except Exception as exc:  # placing is an improvement; without it the cautious windows stand
+        logger.warning("Could not look up the source audio of version %s: %s", version_id, exc)
+        return None
+    _source_cache[version_id] = found
+    return found
 
 
 def parse_cuts(spec: str) -> list[Range]:
@@ -210,10 +242,13 @@ def edit_playlist(
             if after_gap:
                 out.append("#EXT-X-DISCONTINUITY")
                 after_gap = False
+            # A copied segment holds film time somewhere in [lo, hi] (keyframes can be seconds apart),
+            # so it is muted when a mute touches that span. The windows here are the cautious
+            # fallback; serve_muted normally finds where the segment really starts and mutes the word.
             windows = [
                 (max(0.0, (m_start - start) / 1000), min(duration_ms, m_end + late_ms - start) / 1000)
                 for m_start, m_end in (mutes or ())
-                if m_start < end and m_end + late_ms > start
+                if m_start < hi + (0 if keyframes else late_ms) and m_end + late_ms > lo
             ]
             if windows:
                 muted[index] = windows
@@ -641,10 +676,13 @@ def eligible_mutes(pad_ms: int = MUTE_PAD_MS) -> VersionRangesProvider:
         else:
             segments = await db.get_active_segments_for_rating_key(rating_key)
         prefs = await db.get_user_category_prefs(username) if username else {}
+        # Words placed by word_align or by hand are already padded to the word; only imported
+        # mutes (whose timing is whatever the file said) get the extra cushion.
         return [
-            (max(0, seg["start_ms"] - pad_ms), seg["end_ms"] + pad_ms)
+            (max(0, seg["start_ms"] - pad), seg["end_ms"] + pad)
             for seg in segments
             if _is_filtered(seg, prefs) and _resolve_action(seg, prefs) == "mute"
+            for pad in [0 if seg.get("precision") in ("word", "manual") else pad_ms]
         ]
 
     return provider
@@ -1022,7 +1060,10 @@ def create_proxy_app(
                             index, session_id)
                 return FileResponse(src, media_type="video/mp2t",
                                     background=BackgroundTask(shutil.rmtree, workdir, ignore_errors=True))
-            await stream_mute.mute_segment(src, dst, windows)
+            placed = await _exact_windows(sess, index, src)
+            if placed is not None:
+                windows = placed
+            await stream_mute.mute_segment(src, dst, windows, from_audio=placed is not None)
         except Exception as exc:
             size = src.stat().st_size if src.exists() else 0
             head = ""
@@ -1039,6 +1080,26 @@ def create_proxy_app(
         await _record_muted(sess, index)
         return FileResponse(dst, media_type="video/mp2t",
                             background=BackgroundTask(shutil.rmtree, workdir, ignore_errors=True))
+
+    async def _exact_windows(sess: "_Session", index: int, src: Path) -> list[tuple[float, float]] | None:
+        """The session's mutes as windows from the segment's first audio sample, measured, or None.
+
+        The segment's audio is matched against the source file (stream_mute.locate) to learn the film
+        time it starts at; without a match the caller keeps the cautious nominal windows.
+        """
+        source = await _source_audio(sess.version_id)
+        if source is None:
+            return None
+        nominal = sess.muted_at.get(index, 0) / 1000
+        film_start = await stream_mute.locate(src, source[0], source[1], nominal,
+                                              LOCATE_SEARCH_COPY_S if sess.keyframes else LOCATE_SEARCH_S)
+        if film_start is None:
+            return None
+        return [
+            (max(0.0, m_start / 1000 - film_start), m_end / 1000 - film_start)
+            for m_start, m_end in sess.mutes
+            if m_end / 1000 > film_start and m_start / 1000 < film_start + _LONGEST_SEGMENT_S
+        ]
 
     async def _record_muted(sess: "_Session", index: int) -> None:
         if index in sess.mutes_recorded:

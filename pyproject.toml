@@ -23,6 +23,8 @@ dependencies = [
     "tokenizers>=0.15",
     "onnxruntime>=1.17",
     "opencv-python-headless>=4.8",
+    # Word timing for language hits (word_align): local Whisper on CTranslate2, GPU or CPU.
+    "faster-whisper>=1.1",
 ]
 
 [project.scripts]
