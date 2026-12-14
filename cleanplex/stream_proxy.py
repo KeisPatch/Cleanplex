@@ -659,6 +659,22 @@ def eligible_ranges(pre_ms: int = 3000, post_ms: int = 3000) -> VersionRangesPro
     return provider
 
 
+# Muted words closer than this become one silence: in a run of swears ("you m-f-ing f-er") the
+# syllables between them would otherwise flicker through.
+MUTE_JOIN_GAP_MS = 600
+
+
+def join_mutes(ranges: list[Range], gap_ms: int = MUTE_JOIN_GAP_MS) -> list[Range]:
+    """Merge mute ranges that overlap or sit within *gap_ms* of each other, in time order."""
+    out: list[Range] = []
+    for start, end in sorted(ranges):
+        if out and start - out[-1][1] <= gap_ms:
+            out[-1] = (out[-1][0], max(out[-1][1], end))
+        else:
+            out.append((start, end))
+    return out
+
+
 def eligible_mutes(pad_ms: int = MUTE_PAD_MS) -> VersionRangesProvider:
     """Provider of the ranges whose audio this viewer's settings silence, when the mute mode is "mute".
 
@@ -678,12 +694,13 @@ def eligible_mutes(pad_ms: int = MUTE_PAD_MS) -> VersionRangesProvider:
         prefs = await db.get_user_category_prefs(username) if username else {}
         # Words placed by word_align or by hand are already padded to the word; only imported
         # mutes (whose timing is whatever the file said) get the extra cushion.
-        return [
+        ranges = [
             (max(0, seg["start_ms"] - pad), seg["end_ms"] + pad)
             for seg in segments
             if _is_filtered(seg, prefs) and _resolve_action(seg, prefs) == "mute"
             for pad in [0 if seg.get("precision") in ("word", "manual") else pad_ms]
         ]
+        return join_mutes(ranges)
 
     return provider
 

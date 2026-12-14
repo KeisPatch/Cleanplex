@@ -321,7 +321,7 @@ These rules are invariants. Breaking them requires an explicit discussion issue 
 - **X-Forwarded-For carries only public client addresses.** nginx replaces whatever the client sent; LAN clients get none, because Plex ignores a private address there and marks the viewer remote.
 - **nginx passes `Host $http_host`**, never `$host`: Plex builds redirect URLs from it and `$host` drops the port.
 - **Redirect to the interface's own address, never to loopback**: macOS drops other machines' traffic redirected to 127.0.0.1 (outage 2026-11-05).
-- **A muted segment is placed by its audio**: `stream_mute.locate` matches the segment's audio against the source file around its nominal time (±12 s copy, ±3 s re-encode) and the mute windows are measured from its first audio sample. Without a match (score below 0.6) the cautious nominal windows stand.
+- **A muted segment is placed by its audio**: `stream_mute.locate` matches the segment's audio against the source file around its nominal time (±12 s copy, ±3 s re-encode) and the mute windows are measured from its first audio sample. Without a match (score below 0.6) the cautious nominal windows stand. A viewer's muted words less than `MUTE_JOIN_GAP_MS` (0.6 s) apart are joined into one silence (`join_mutes`), after their own filter.
 - **Copy mode only with a matching keyframe index**: one Plex part for the title (`title_parts`) and an unchanged file; otherwise Plex re-encodes. Cut decisions use the conservative keyframe bounds in `edit_playlist`.
 - **The backstop acts only when `enforcement_enabled` is set** (by the installer), and a dev instance must keep it off — it watches the same Plex.
 

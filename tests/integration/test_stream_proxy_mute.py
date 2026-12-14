@@ -586,3 +586,28 @@ async def test_locate_finds_a_reencoded_segments_film_time(tmp_path):
     found = await stream_mute.locate(segment, str(source), 0, nominal_s=10.0, search_s=12.0)
 
     assert found is not None and abs(found - 11.3) < 0.03
+
+
+def test_a_run_of_swears_is_muted_as_one_silence():
+    words = [(1000, 1400), (1700, 2300), (2500, 2900), (5000, 5400)]
+    assert sp.join_mutes(words) == [(1000, 2900), (5000, 5400)]
+
+
+async def test_close_words_a_viewer_mutes_reach_the_stream_as_one_range(setup_db):
+    """Joining happens after the viewer's own filter, so only words they mute are joined."""
+    await db.upsert_scan_jobs_batch([{
+        "plex_guid": "g", "title": "T", "file_path": "/m.mkv", "rating_key": "42", "library_id": "1",
+        "library_title": "Movies",
+        "versions": [{"plex_media_id": "m", "resolution": "1080", "file_path": "/m.mkv", "duration_ms": 9_000_000}],
+    }])
+    (version,) = await db.get_title_versions("g")
+    await db.insert_segments_bulk("g", "T", [
+        {"start_ms": 1000, "end_ms": 1400, "category": "language", "severity": "high", "action": "mute"},
+        {"start_ms": 1800, "end_ms": 2200, "category": "language", "severity": "high", "action": "mute"},
+        {"start_ms": 9000, "end_ms": 9400, "category": "language", "severity": "high", "action": "mute"},
+    ], source="subtitles", version_id=version["id"])
+    async with db.get_connection() as conn:
+        await conn.execute("UPDATE segments SET precision='word'")
+        await conn.commit()
+    await db.upsert_user_category_pref("viewer", "language", 1, "")
+    assert await sp.eligible_mutes()("42", "viewer", version["id"]) == [(1000, 2200), (9000, 9400)]
