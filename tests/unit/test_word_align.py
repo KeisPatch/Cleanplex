@@ -110,10 +110,12 @@ async def test_a_line_no_tier_places_is_left_for_review(monkeypatch):
     monkeypatch.setattr(word_align, "choose_audio", fake_audio)
     monkeypatch.setattr(word_align, "read_audio", fake_read)
     monkeypatch.setattr(word_align, "transcribe", deaf)
+    monkeypatch.setattr(word_align, "on_gpu", lambda: False)
 
     assert await word_align.align_version(
         {"plex_guid": "g", "version_id": vid, "title": "Die Hard", "file_path": "/m/dh.mkv"}) == (0, 1)
-    assert models == [t.model for t in word_align.TIERS]
+    # Without a GPU the heavy tier is skipped.
+    assert models == [t.model for t in word_align.TIERS if not t.gpu_only]
     review = await db.get_unresolved_lines()
     assert len(review) == 1 and review[0]["cue_text"] == "Yippee ki-yay, motherfucker."
 

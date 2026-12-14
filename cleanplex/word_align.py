@@ -52,6 +52,7 @@ class Tier:
     model: str
     centre: bool  # dialogue channel only (5.1/7.1), else the whole mix
     margin_ms: int  # audio taken before and after the cue
+    gpu_only: bool = False  # too heavy for the CPU of a media server (memory and time)
 
 
 # Tried in order until every flagged word of the line is found. Subtitle cues drift by up to a
@@ -60,8 +61,13 @@ class Tier:
 TIERS = (
     Tier("small.en", True, 1000),
     Tier("small.en", False, 2500),
-    Tier("medium.en", True, 2500),
+    # medium.en needs about 1.5 GB and ten seconds a line on a CPU; loaded beside Plex it starved a
+    # 12-thread server of memory (2026-12-14), so it only runs where a GPU is visible.
+    Tier("medium.en", True, 2500, gpu_only=True),
 )
+
+# CPU threads one transcription may use: the server is also playing (and transcoding) films.
+CPU_THREADS = int(os.environ.get("HAYAA_WHISPER_THREADS", "4"))
 
 # Whisper sometimes writes a swear censored ("f***ing", "s---"). Such a token counts as a hit
 # when a listed word the line is known to hold starts with the same letter.
@@ -81,17 +87,41 @@ def _load_model(name: str):
             return model
         from faster_whisper import WhisperModel  # optional dependency, imported on first use
 
+        # One model in memory at a time: a tier that needs another model replaces the loaded one.
+        _models.clear()
         WHISPER_DIR.mkdir(parents=True, exist_ok=True)
-        device = os.environ.get("HAYAA_WHISPER_DEVICE", "auto")
+        device = "cuda" if on_gpu() else "cpu"
         try:
-            model = WhisperModel(name, device=device, compute_type="auto", download_root=str(WHISPER_DIR))
+            model = WhisperModel(name, device=device, compute_type="auto" if device == "cuda" else "int8",
+                                 cpu_threads=CPU_THREADS, num_workers=1, download_root=str(WHISPER_DIR))
         except Exception as exc:  # a visible GPU without its CUDA libraries: fall back to the CPU
             if device == "cpu":
                 raise
-            logger.warning("Whisper could not start on %s (%s); using the CPU", device, exc)
-            model = WhisperModel(name, device="cpu", compute_type="int8", download_root=str(WHISPER_DIR))
+            logger.warning("Whisper could not start on the GPU (%s); using the CPU", exc)
+            _gpu_state[0] = False
+            model = WhisperModel(name, device="cpu", compute_type="int8", cpu_threads=CPU_THREADS,
+                                 num_workers=1, download_root=str(WHISPER_DIR))
         _models[name] = model
         return model
+
+
+_gpu_state: list[bool | None] = [None]
+
+
+def on_gpu() -> bool:
+    """True when Whisper runs on a GPU (HAYAA_WHISPER_DEVICE auto|cuda and CUDA sees one)."""
+    if _gpu_state[0] is None:
+        wanted = os.environ.get("HAYAA_WHISPER_DEVICE", "auto")
+        found = False
+        if wanted != "cpu":
+            try:
+                import ctranslate2
+
+                found = ctranslate2.get_cuda_device_count() > 0
+            except Exception:
+                found = False
+        _gpu_state[0] = found
+    return bool(_gpu_state[0])
 
 
 def available() -> bool:
@@ -246,6 +276,8 @@ async def place_line(file_path: str, audio: dict, segment: dict, pattern: re.Pat
     if not expected:
         return None
     for tier in TIERS:
+        if tier.gpu_only and not on_gpu():
+            continue
         if tier.centre and not audio.get("centre") and tier is not TIERS[0]:
             continue  # the same as an earlier whole-mix attempt
         start = max(0, int(segment["start_ms"]) - tier.margin_ms)

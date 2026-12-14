@@ -337,7 +337,7 @@ A subtitle line only says which line holds a listed word, and a line lasts secon
 line is therefore a pointer, never muted itself: a background job cuts the audio around it and
 transcribes it locally with Whisper (faster-whisper, word timestamps; the GPU when one is visible,
 else the CPU), and replaces the line with one mute per word found, padded by 0.12 s. A line it cannot
-place is tried again on the whole mix with a wider window, then with a larger model. What is left
+place is tried again on the whole mix with a wider window, then (only with a GPU) with a larger model. What is left
 goes to **Word review** (sidebar): play the line, mark where the word starts and ends, and save, or
 dismiss it as not a swear. Models download on first use to `~/.cleanplex/models/whisper`
 (`HAYAA_WHISPER_DEVICE=cpu|cuda|auto`, default auto).
