@@ -4,6 +4,7 @@ import { CheckCircle2, XCircle, Loader2, Eye, EyeOff, RotateCcw } from 'lucide-r
 import { useSearchParams } from 'react-router-dom'
 import { UsersPanel } from './Users'
 import BulkRescan from '../components/BulkRescan'
+import PlexSummaryCleanup from '../components/PlexSummaryCleanup'
 import VerifierPanel, { VerifierTraining } from '../components/VerifierPanel'
 import EnforcementPanel from '../components/EnforcementPanel'
 import HayaaPanel from '../components/HayaaPanel'
@@ -49,6 +50,7 @@ interface Settings {
   hover_when_idle: string
   hover_window_start: string
   hover_window_end: string
+  plex_summary_enabled: string
 }
 
 // Seven sections grouped by what the user is doing (#236). Users, Hayaa and Maintenance save or act
@@ -106,6 +108,7 @@ const DEFAULT: Settings = {
   hover_when_idle: '1',
   hover_window_start: '00:00',
   hover_window_end: '07:00',
+  plex_summary_enabled: '0',
 }
 
 // A <label> around the control, so each box is named by its label for screen readers (#238).
@@ -406,6 +409,9 @@ export default function SettingsPage() {
                     )}
                   </div>
                   <p className="text-xs text-muted">{t('settings_test_connection_hint')}</p>
+                  <div className="border-t border-hayaa-border pt-4">
+                    {checkbox('plex_summary_enabled', t('settings_plex_summary_enabled'), t('settings_plex_summary_enabled_hint'))}
+                  </div>
                 </div>
               </Card>
               <Card title={t('settings_sec_language')} desc={t('settings_language_hint')}>
@@ -722,6 +728,9 @@ export default function SettingsPage() {
                     </span>
                   )}
                 </div>
+              </Card>
+              <Card title={t('plex_cleanup_title')} desc={t('plex_cleanup_desc')}>
+                <PlexSummaryCleanup />
               </Card>
               <Card title={t('ver_training_title')} desc={t('ver_training_desc')}>
                 <VerifierTraining />

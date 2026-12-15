@@ -1,4 +1,5 @@
-"""Describes a title's scan in its Plex summary and keeps that block current (#136)."""
+"""Describes a title's scan in its Plex summary and keeps that block current (#136), when the
+plex_summary_enabled setting is on (off by default), and removes the blocks already written."""
 
 from __future__ import annotations
 
@@ -17,6 +18,19 @@ DEBOUNCE_S = 2.0
 _pending: dict[str, asyncio.Task] = {}
 
 _SOURCE_NAMES = {"scanner": "NudeNet", "siglip": "SigLIP", "subtitles": "subtitles"}
+
+# Last known plex_summary_enabled, so the synchronous refresh_soon can return at once when it is off.
+# None = not read yet. refresh_now always reads the database, so a stale True never writes anything.
+_enabled_cache: bool | None = None
+
+# Removing blocks already written: one Plex edit per title, CLEANUP_DELAY_S apart, resumable from
+# CLEANUP_CURSOR_KEY (the last rating key handled) after a restart.
+CLEANUP_DELAY_S = 0.25
+CLEANUP_CURSOR_KEY = "plex_summary_cleanup_cursor"
+CLEANUP_SAMPLES = 3
+_cleanup: dict = {"running": False, "dry_run": None, "checked": 0, "total": 0, "with_block": 0,
+                  "changed": 0, "failed": 0, "samples": [], "error": None, "finished": False}
+_cleanup_task: asyncio.Task | None = None
 
 
 def label_name(label: str) -> str:
@@ -100,9 +114,26 @@ def _review_lines(stats: dict) -> list[str]:
     return [f"Reviewed: {', '.join(parts)}"] if parts else []
 
 
+def set_enabled(enabled: bool) -> None:
+    """Record the plex_summary_enabled setting after a save, so refresh_soon sees it at once."""
+    global _enabled_cache
+    _enabled_cache = enabled
+
+
+async def is_enabled() -> bool:
+    enabled = await db.get_setting("plex_summary_enabled", "0") == "1"
+    set_enabled(enabled)
+    return enabled
+
+
 async def refresh_now(plex_guid: str) -> None:
-    """Write the title's current description to Plex. Quiet on failure: this is a courtesy."""
+    """Write the title's current description to Plex. Quiet on failure: this is a courtesy.
+
+    Does nothing at all (no Plex call) while plex_summary_enabled is off.
+    """
     try:
+        if not await is_enabled():
+            return
         stats = await db.get_summary_stats(plex_guid)
         if stats is None or not stats["job"].get("rating_key"):
             return
@@ -124,7 +155,81 @@ async def _refresh_after_delay(plex_guid: str) -> None:
 
 def refresh_soon(plex_guid: str) -> None:
     """Schedule a debounced refresh; a newer call for the same title replaces a waiting one."""
+    if _enabled_cache is False:
+        return
     existing = _pending.pop(plex_guid, None)
     if existing and not existing.done():
         existing.cancel()
     _pending[plex_guid] = asyncio.create_task(_refresh_after_delay(plex_guid))
+
+
+# ── Removing the blocks already written ───────────────────────────────────────
+
+def cleanup_status() -> dict:
+    """Progress and result of the last block removal (or check) since this process started."""
+    return {**_cleanup, "samples": list(_cleanup["samples"])}
+
+
+def start_cleanup(dry_run: bool) -> dict:
+    """Start removing Cleanplex blocks from Plex summaries in the background (or only count them).
+
+    A second start while one runs is ignored; the status says what is running.
+    """
+    global _cleanup_task
+    if _cleanup_task and not _cleanup_task.done():
+        return cleanup_status()
+    _cleanup.update(running=True, dry_run=dry_run, checked=0, total=0, with_block=0, changed=0, failed=0,
+                    samples=[], error=None, finished=False)
+    _cleanup_task = asyncio.create_task(run_cleanup(dry_run))
+    return cleanup_status()
+
+
+async def run_cleanup(dry_run: bool) -> dict:
+    """Walk the scanned titles' rating keys and take the Cleanplex block out of their Plex summaries.
+
+    dry_run: read only; count the titles with a block and keep CLEANUP_SAMPLES before/after samples.
+    Otherwise each title with a block gets one edit (summary text without the block, field unlocked),
+    CLEANUP_DELAY_S apart, and the cursor setting records progress so a restart resumes after it.
+    Nothing else about a title is touched, and Hayaa's own scan data is left alone.
+    """
+    _cleanup.update(running=True, dry_run=dry_run, finished=False, error=None)
+    try:
+        client = plex_mod.get_client()
+        cursor = None if dry_run else await db.get_setting(CLEANUP_CURSOR_KEY, "")
+        keys = await db.get_scanned_rating_keys(int(cursor) if cursor else None)
+        _cleanup["total"] = len(keys)
+        chunk = plex_mod.CAST_CHUNK
+        for i in range(0, len(keys), chunk):
+            part = keys[i:i + chunk]
+            found = await client.find_cleanplex_blocks(part)
+            _cleanup["with_block"] += len(found)
+            for hit in found:
+                if dry_run:
+                    if len(_cleanup["samples"]) < CLEANUP_SAMPLES:
+                        _cleanup["samples"].append({
+                            "rating_key": hit["rating_key"], "locked": hit["locked"], "before": hit["summary"],
+                            "after": client._strip_cleanplex_block(hit["summary"])})
+                    continue
+                try:
+                    done = await client.remove_cleanplex_block(hit["rating_key"])
+                except Exception as exc:
+                    _cleanup["failed"] += 1
+                    logger.warning("Could not remove the Cleanplex block from rating_key=%s: %s", hit["rating_key"], exc)
+                else:
+                    if done:
+                        _cleanup["changed"] += 1
+                        logger.info("Removed the Cleanplex block from Plex summary rating_key=%s%s",
+                                    hit["rating_key"], " (summary unlocked)" if done["was_locked"] else "")
+                await asyncio.sleep(CLEANUP_DELAY_S)
+            _cleanup["checked"] += len(part)
+            if not dry_run:
+                await db.set_setting(CLEANUP_CURSOR_KEY, part[-1])
+        if not dry_run:
+            await db.set_setting(CLEANUP_CURSOR_KEY, "")   # finished: the next run starts from the top
+        _cleanup["finished"] = True
+    except Exception as exc:
+        _cleanup["error"] = str(exc) or type(exc).__name__
+        logger.warning("Plex summary cleanup stopped: %s", _cleanup["error"])
+    finally:
+        _cleanup["running"] = False
+    return cleanup_status()

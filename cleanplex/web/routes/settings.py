@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, field_validator
 from ...logger import get_logger
 from ... import database as db
 from ... import events
+from ... import plex_summary
 from ...importers._common import DETECTOR_LABELS as _DETECTOR_LABELS
 import cleanplex.plex_client as plex_mod
 from ... import scanner as scan_mod
@@ -57,6 +58,7 @@ class SettingsPayload(BaseModel):
     hover_when_idle: Literal["0", "1"] | None = None
     hover_window_start: str | None = Field(None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     hover_window_end: str | None = Field(None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    plex_summary_enabled: Literal["0", "1"] | None = None
 
 
     @field_validator("label_thresholds", "siglip_label_thresholds")
@@ -146,6 +148,9 @@ async def update_settings(payload: SettingsPayload):
     
     await db.update_settings(data)
 
+    if "plex_summary_enabled" in data:
+        plex_summary.set_enabled(data["plex_summary_enabled"] == "1")
+
     # Invalidate scan_labels cache so the next segment expand reflects the new value.
     if "scan_labels" in data:
         _invalidate_scan_labels_cache()
@@ -164,6 +169,26 @@ async def update_settings(payload: SettingsPayload):
 
     events.publish("settings_changed")
     return {"ok": True}
+
+
+class SummaryCleanupPayload(BaseModel):
+    dry_run: bool = True
+
+
+@router.post("/plex-summary-cleanup")
+async def start_plex_summary_cleanup(payload: SummaryCleanupPayload | None = None):
+    """Remove Hayaa's scan block from Plex summaries in the background, or only count them (dry_run, the default).
+
+    Walks the scanned titles' rating keys; each title with a block gets its summary back without it,
+    unlocked. Returns the status; poll GET for progress.
+    """
+    return plex_summary.start_cleanup((payload or SummaryCleanupPayload()).dry_run)
+
+
+@router.get("/plex-summary-cleanup")
+async def plex_summary_cleanup_status():
+    """Progress and result of the last Plex summary cleanup or check, with up to three before/after samples."""
+    return plex_summary.cleanup_status()
 
 
 class TestConnectionPayload(BaseModel):

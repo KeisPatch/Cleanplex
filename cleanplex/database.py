@@ -483,6 +483,9 @@ DEFAULT_SETTINGS = {
     # silences their audio and keeps the picture, "cut" removes them like skips, "leave" plays
     # them unfiltered. Skip segments are always cut.
     "enforcement_mute_mode": "mute",
+    # Write the scan report block into each title's Plex summary (#136). Off by default: the
+    # report stays in Hayaa's own database and UI, and Plex keeps its real descriptions.
+    "plex_summary_enabled": "0",
     # Stop a filtered viewer's stream of a flagged title that never passed the proxy.
     "enforcement_backstop": "1",
     # Set when the front door is installed (every client reaches Plex through the proxy).
@@ -979,6 +982,19 @@ async def get_all_settings() -> dict[str, str]:
     async with get_connection() as conn:
         rows = await conn.execute_fetchall("SELECT key, value FROM settings")
         return {row["key"]: row["value"] for row in rows}
+
+
+async def get_scanned_rating_keys(after: int | None = None) -> list[str]:
+    """Distinct Plex rating keys of scan jobs, in numeric order; only those above *after* when given.
+
+    The titles Hayaa may have written a Plex summary block for, so the cleanup never sweeps the library.
+    """
+    sql = ("SELECT DISTINCT rating_key FROM scan_jobs WHERE rating_key GLOB '[0-9]*'"
+           + (" AND CAST(rating_key AS INTEGER) > ?" if after is not None else "")
+           + " ORDER BY CAST(rating_key AS INTEGER)")
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(sql, (after,) if after is not None else ())
+        return [str(row["rating_key"]) for row in rows]
 
 
 async def get_setting(key: str, default: str = "") -> str:

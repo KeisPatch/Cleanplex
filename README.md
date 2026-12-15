@@ -47,7 +47,7 @@ While someone watches, the service polls Plex (every 5 s by default, tighter as 
 A full browser interface at `http://your-server:7979`. Every page updates live: the server pushes changes (scans, new segments, synced titles, skips, active streams, user and marker changes) over Server-Sent Events, so nothing needs a manual refresh. Pages: Dashboard, Library, Segments, Markers, Analytics, Users and Settings (see [Web UI Pages](#web-ui-pages)).
 
 ### 4. Plex integration
-Cleanplex also writes a short **"Cleanplex scan:" block into each scanned title's Plex summary** (status, segment count and what found them, false positives and corrections). It is refreshed a couple of seconds after scans, deletes, false-positive marks, relabels and imports, and only touches its own block.
+Cleanplex can also write a short **"Cleanplex scan:" block into each scanned title's Plex summary** (status, segment count and what found them, false positives and corrections). It is off by default (Settings → Plex Connection, *Write scan details into Plex descriptions*); when on, it is refreshed a couple of seconds after scans, deletes, false-positive marks, relabels and imports, and only touches its own block. **Settings → Maintenance → Remove scan details from Plex descriptions** takes blocks already written back out: *Check first* counts the titles that have one and shows three before/after samples without writing, then the removal edits only those summaries (the rest of the text kept as it was, the field unlocked so Plex can refresh it), a few per second, and resumes where it stopped after a restart. API: `POST /api/settings/plex-summary-cleanup` (`{"dry_run": true}` by default), progress at `GET` on the same path.
 
 ## Requirements
 
@@ -168,6 +168,7 @@ All configuration is done via the **web UI** at `http://your-server:7979/setting
 |---|---|---|
 | Plex Server URL | — | e.g. `http://192.168.1.10:32400` |
 | Plex Token | — | Your Plex authentication token |
+| Write scan details into Plex descriptions | off | Adds the scan report block to each scanned title's Plex summary (`plex_summary_enabled`). Off: no Plex writes; the details stay in this UI |
 | Hayaa service URL | — | Hayaa sync API, https (plain http only to this machine, for Hayaa's dev server) |
 | Hayaa sign-in URL | — | Hayaa's sign-in (OAuth) host, https |
 | Stream check interval | 5s | Longest wait between checks of Plex's active streams: stops filtered streams that bypassed the front door, updates the Dashboard, and drives fallback skipping (checks tighten near a segment) |

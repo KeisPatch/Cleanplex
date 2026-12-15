@@ -761,6 +761,56 @@ class PlexClient:
             "[[/CLEANPLEX]]"
         )
 
+    async def find_cleanplex_blocks(self, rating_keys: list[str]) -> list[dict]:
+        """Return [{rating_key, summary, locked}] for the items whose Plex summary carries a Cleanplex block.
+
+        Read in chunks of CAST_CHUNK keys per request; a key Plex no longer has is skipped.
+        """
+        srv = await asyncio.to_thread(self._get_server)
+        found: list[dict] = []
+
+        def collect(items) -> None:
+            for item in items:
+                summary = getattr(item, "summary", "") or ""
+                if "[[CLEANPLEX]]" in summary:
+                    found.append({"rating_key": str(item.ratingKey), "summary": summary,
+                                  "locked": self._summary_locked(item)})
+
+        for i in range(0, len(rating_keys), CAST_CHUNK):
+            chunk = rating_keys[i:i + CAST_CHUNK]
+            try:
+                collect(await asyncio.to_thread(srv.fetchItems, "/library/metadata/" + ",".join(chunk)))
+            except NotFound:
+                # One missing key 404s the whole chunk (see get_cast): ask one by one.
+                for key in chunk:
+                    try:
+                        collect(await asyncio.to_thread(srv.fetchItems, f"/library/metadata/{key}"))
+                    except NotFound:
+                        pass
+        return found
+
+    @staticmethod
+    def _summary_locked(item: Any) -> bool:
+        return any(getattr(f, "name", None) == "summary" and getattr(f, "locked", False)
+                   for f in (getattr(item, "fields", None) or []))
+
+    async def remove_cleanplex_block(self, rating_key: str) -> dict | None:
+        """Take the Cleanplex block out of one item's Plex summary and unlock the summary field.
+
+        Reads the item again, so a block already gone (or never there) means no write and None.
+        Only the summary is edited: its text without the block, and summary.locked=0 so Plex can
+        refresh the real description. Returns {rating_key, before, after, was_locked}.
+        """
+        srv = await asyncio.to_thread(self._get_server)
+        item = await asyncio.to_thread(srv.fetchItem, int(rating_key))
+        before = getattr(item, "summary", "") or ""
+        if "[[CLEANPLEX]]" not in before:
+            return None
+        after = self._strip_cleanplex_block(before)
+        was_locked = self._summary_locked(item)
+        await asyncio.to_thread(item.edit, **{"summary.value": after, "summary.locked": 0})
+        return {"rating_key": str(rating_key), "before": before, "after": after, "was_locked": was_locked}
+
     async def update_cleanplex_summary(
         self,
         rating_key: str,
