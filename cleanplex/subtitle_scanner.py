@@ -533,3 +533,73 @@ async def rescan_changed_subtitles() -> int:
         except Exception as exc:  # one bad file must not stop the rest
             logger.warning("Subtitle rescan failed for '%s': %s", title, exc)
     return rescanned
+
+
+# ── Subtitles for players that render their own (calyx) ────────────────────────
+# Plex serves sidecar subtitle files but answers 501 for a track inside the video file, and a player
+# that masks muted words in its subtitles needs the text, not a burned-in picture. These are the text
+# codecs ffmpeg can write out as WebVTT; picture tracks (PGS, DVD, DVB) are burned in by Plex instead.
+TEXT_SUBTITLE_CODECS = {"subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"}
+_SUBS_CACHE_MAX = 400  # extracted tracks kept on disk; oldest removed first
+_extract_lock = asyncio.Lock()  # one extraction at a time: each reads the whole video file
+
+
+def _subs_cache_dir() -> Path:
+    from .paths import DATA_DIR
+
+    path = Path(DATA_DIR) / "subtitle-cache"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+async def extract_track_as_webvtt(file_path: str, stream_index: int) -> str | None:
+    """The text subtitle track at ffmpeg stream *stream_index* (Plex's stream `index`) as WebVTT, or None.
+
+    None when the file is missing, the stream is not a text subtitle, or ffmpeg fails. Results are cached
+    under the data dir, keyed by path, size, mtime and stream (CLAUDE.md 5.7's file identity rule).
+    """
+    import hashlib
+
+    src = Path(file_path)
+    try:
+        st = await asyncio.to_thread(src.stat)
+    except OSError:
+        return None
+    key = hashlib.sha256(f"{file_path}|{st.st_size}|{int(st.st_mtime)}|{stream_index}".encode()).hexdigest()[:32]
+    cached = _subs_cache_dir() / f"{key}.vtt"
+    if cached.exists():
+        return await asyncio.to_thread(cached.read_text, encoding="utf-8")
+    async with _extract_lock:
+        if cached.exists():
+            return await asyncio.to_thread(cached.read_text, encoding="utf-8")
+        probe = await asyncio.create_subprocess_exec(
+            _FFPROBE_BIN, "-loglevel", "error", "-select_streams", str(stream_index),
+            "-show_entries", "stream=index,codec_type,codec_name", "-of", "json", file_path,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        out, _ = await probe.communicate()
+        try:
+            streams = json.loads(out.decode("utf-8", errors="replace")).get("streams", []) if probe.returncode == 0 else []
+        except json.JSONDecodeError:
+            streams = []
+        if not streams or streams[0].get("codec_type") != "subtitle" \
+                or streams[0].get("codec_name") not in TEXT_SUBTITLE_CODECS:
+            return None
+        proc = await asyncio.create_subprocess_exec(
+            _FFMPEG_BIN, "-loglevel", "error", "-i", file_path, "-map", f"0:{stream_index}",
+            "-f", "webvtt", "pipe:1", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        vtt, _ = await proc.communicate()
+        if proc.returncode != 0 or not vtt:
+            logger.warning("Could not extract subtitle stream %d of %s", stream_index, file_path)
+            return None
+        text = vtt.decode("utf-8", errors="replace")
+        await asyncio.to_thread(cached.write_text, text, encoding="utf-8")
+        await asyncio.to_thread(_prune_subs_cache)
+        return text
+
+
+def _prune_subs_cache() -> None:
+    files = sorted(_subs_cache_dir().glob("*.vtt"), key=lambda p: p.stat().st_mtime)
+    for old in files[:-_SUBS_CACHE_MAX]:
+        old.unlink(missing_ok=True)

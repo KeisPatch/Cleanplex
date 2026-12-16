@@ -27,6 +27,7 @@ from .routes.events_routes import router as events_router
 from .routes.enforcement_routes import router as enforcement_router
 from .routes.setup_routes import router as setup_router
 from .routes.language_routes import router as language_router
+from .routes.playback_routes import router as playback_router
 from .routes.sexscene_routes import router as sexscene_router
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -93,6 +94,7 @@ def create_app() -> FastAPI:
     app.include_router(enforcement_router)
     app.include_router(setup_router)
     app.include_router(language_router)
+    app.include_router(playback_router)
     app.include_router(sexscene_router)
 
     # Serve built React frontend (if present)

@@ -109,7 +109,11 @@ async def _backstop(session, client) -> None:
         return
     if await db.is_proxied(session.client_identifier, session.rating_key):
         return
-    from .stream_proxy import eligible_ranges
+    from .stream_proxy import eligible_ranges, is_exempt_client
+
+    # A player that filters for itself (calyx) was let through by the proxy on purpose.
+    if is_exempt_client(session.client_identifier):
+        return
 
     resolve_fn = getattr(db, "resolve_session_version", None)
     vid = (

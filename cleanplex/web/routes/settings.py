@@ -97,6 +97,8 @@ async def get_settings():
     settings = await db.get_all_settings()
     settings["plex_token_set"] = bool(settings.get("plex_token"))
     settings["plex_token"] = ""
+    # The key that signs calyx's playback passes never leaves the server (CLAUDE.md 5.8).
+    settings.pop("enforcement_exempt_secret", None)
     return settings
 
 
