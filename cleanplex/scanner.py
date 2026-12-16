@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
 import json
 import os
@@ -25,7 +26,7 @@ from .segment_refine import REFINE_MAX_FRAMES, dense_hits  # noqa: F401 (REFINE_
 from .logger import get_logger
 from . import database as db
 from .importers._common import severity_for_labels
-from . import ort_runtime
+from . import ml_process, ort_runtime
 
 if TYPE_CHECKING:
     pass
@@ -65,11 +66,24 @@ MODEL_IDLE_RELEASE_S = 300.0
 _infer_active = 0
 _infer_last_used = 0.0
 _pool_used = False
+# With CLEANPLEX_MODEL_PROCESS=1 detection runs in this child process instead of the thread pool:
+# one model copy for all workers, and an out-of-memory kill takes the child, not the web server.
+_model_process: ml_process.ModelProcess | None = None
+# Scans of a version cut short by a dying model process. A version that kills it twice is marked
+# failed instead of being re-queued forever.
+MODEL_DEATHS_BEFORE_FAILED = 2
+_model_deaths: dict[str, int] = {}
+# Set by the memory guard (main.py): no job is claimed and running scans are re-queued.
+_memory_paused = False
+# Below this much free host memory the scanner starts one worker, whatever scan_workers says.
+LOW_HOST_RAM_BYTES = 3 * 1024 ** 3
 
 
 async def _infer(fn, *args):
-    """Run a blocking detection call on the inference pool (default pool if none yet)."""
+    """Run a blocking detection call in the model process, or on the inference pool (default pool if none yet)."""
     global _infer_active, _infer_last_used, _pool_used
+    if _model_process is not None:
+        return await _model_process.run(fn, *args)
     pool = _inference_pool
     if pool is None:
         return await asyncio.to_thread(fn, *args)
@@ -84,6 +98,8 @@ async def _infer(fn, *args):
 
 def release_idle_models(now: float | None = None) -> bool:
     """Replace the inference pool if it holds models and has been idle MODEL_IDLE_RELEASE_S; True if it did."""
+    if _model_process is not None:
+        return _model_process.release_if_idle(now)
     if _inference_pool is None or not _pool_used or _infer_active:
         return False
     if (now if now is not None else time.monotonic()) - _infer_last_used < MODEL_IDLE_RELEASE_S:
@@ -94,8 +110,19 @@ def release_idle_models(now: float | None = None) -> bool:
 
 
 def _replace_inference_pool(size: int | None) -> None:
-    """Swap in a pool of *size* threads (None: none), letting the old one wind down."""
-    global _inference_pool, _inference_pool_size, _pool_used
+    """Swap in a pool of *size* threads (None: none), letting the old one wind down.
+
+    In model-process mode a fresh child replaces the old one instead (it reads the thread cap
+    when it starts); size only says whether there is one.
+    """
+    global _inference_pool, _inference_pool_size, _pool_used, _model_process
+    if _model_process is not None:
+        _model_process.release("scanner restart")
+        _model_process = None
+    if size and ml_process.enabled():
+        _model_process = ml_process.ModelProcess("detect", MODEL_IDLE_RELEASE_S)
+        _model_process.threads = ort_runtime.intra_op_threads()
+        size = None  # no thread pool beside it
     _inference_pool_size, _pool_used = size, False
     old, _inference_pool = _inference_pool, (
         ThreadPoolExecutor(max_workers=size, thread_name_prefix="cleanplex-infer") if size else None
@@ -365,7 +392,45 @@ async def _wait_for_work(timeout: float) -> None:
 
 
 def is_paused() -> bool:
-    return _paused or hold_active()
+    return _paused or hold_active() or _memory_paused
+
+
+def set_memory_pause(paused: bool) -> None:
+    """Pause or resume scanning for the memory guard; running scans re-queue at their next frame."""
+    global _memory_paused
+    if paused == _memory_paused:
+        return
+    _memory_paused = paused
+    events.publish("scanner_changed")
+    if not paused:
+        _queue_cond_notify_soon()
+
+
+def model_processes() -> list[ml_process.ModelProcess]:
+    """The scanner's model process, for the memory guard (empty when models run in threads)."""
+    return [_model_process] if _model_process is not None else []
+
+
+def _queue_cond_notify_soon() -> None:
+    try:
+        asyncio.get_running_loop().create_task(_notify_workers())
+    except RuntimeError:
+        pass  # no loop (tests calling it synchronously): workers poll anyway
+
+
+async def _after_title() -> None:
+    """Hand a finished title's memory back: collect, trim the heap, tidy or replace the model child."""
+    gc.collect()
+    ml_process.malloc_trim()
+    if _model_process is not None:
+        await _model_process.tidy()
+
+
+def worker_count_for(configured: int, free_bytes: int | None) -> int:
+    """scan_workers, cut to 1 while the host has less than LOW_HOST_RAM_BYTES free."""
+    if configured > 1 and free_bytes is not None and free_bytes < LOW_HOST_RAM_BYTES:
+        return 1
+    return configured
 
 
 async def enqueue(plex_guid: str) -> None:
@@ -1201,7 +1266,7 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
                     # A scan exempt from the window ignores the window-driven pause too: otherwise
                     # an idle worker's pause_scanner() aborts it (#201). A manual pause stops every
                     # scan (#252).
-                    if hold_active() or (_paused and not window_exempt):
+                    if hold_active() or _memory_paused or (_paused and not window_exempt):
                         # Re-queue for later
                         await db.release_scan_job(plex_guid, requeue=True, progress=idx / total_steps, version_id=vid)
                         await _notify_workers()
@@ -1295,6 +1360,20 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
         # not left 'scanning' (and so unclaimable) until the next process start.
         await asyncio.shield(db.release_scan_job(plex_guid, requeue=True, version_id=vid))
         raise
+    except ml_process.ModelProcessDied as exc:
+        key = f"{plex_guid}:{vid}"
+        # The memory guard stopping the child is not this title's doing: re-queue without counting.
+        if not _memory_paused:
+            _model_deaths[key] = _model_deaths.get(key, 0) + 1
+        if _model_deaths.get(key, 0) >= MODEL_DEATHS_BEFORE_FAILED:
+            _model_deaths.pop(key, None)
+            logger.error("Scan failed for %s: the model process died %d times scanning it",
+                         title, MODEL_DEATHS_BEFORE_FAILED)
+            await db.update_scan_job_status(plex_guid, "failed", error_msg=f"model process died ({exc})",
+                                            version_id=vid)
+        else:
+            logger.warning("Model process died while scanning %s; re-queued", title)
+            await db.release_scan_job(plex_guid, requeue=True, version_id=vid)
     except Exception as exc:
         logger.error("Scan failed for %s: %s", title, exc)
         await db.update_scan_job_status(plex_guid, "failed", error_msg=str(exc), version_id=vid)
@@ -1318,6 +1397,9 @@ async def _scanner_worker_loop(worker_id: int, get_config_fn) -> None:
         await load_hold()
         if hold_active():
             await _wait_for_work(timeout=min(IDLE_POLL_S, max(1.0, _hold_until - time.time())))
+            continue
+        if _memory_paused:
+            await _wait_for_work(timeout=IDLE_POLL_S)
             continue
         config = await get_config_fn()
         in_window = config.is_scan_window()
@@ -1355,6 +1437,7 @@ async def _scanner_worker_loop(worker_id: int, get_config_fn) -> None:
             in_window,
         )
         await scan_video(plex_guid, config, version_id=vid)
+        await _after_title()
 
         # Clear force_scan once the job is finished; a forced job re-queued by the window end or a
         # manual pause keeps its place at the front (#252).
@@ -1379,7 +1462,12 @@ async def scanner_loop(get_config_fn) -> None:
         await rebuild_queue()
 
         config = await get_config_fn()
-        worker_count = max(1, int(getattr(config, "scan_workers", 2)))
+        configured = max(1, int(getattr(config, "scan_workers", 2)))
+        free = ml_process.free_host_ram_bytes()
+        worker_count = worker_count_for(configured, free)
+        if worker_count < configured:
+            logger.warning("Only %d MB of host memory free; starting 1 scan worker instead of %d",
+                           free // ml_process.MiB, configured)
         _worker_pool_size = worker_count
         threads = ort_runtime.configure(worker_count, int(getattr(config, "inference_threads", 0)))
         logger.info("Inference sessions capped at %d thread(s) each", threads)

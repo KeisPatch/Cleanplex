@@ -200,13 +200,7 @@ def _session(name: str):
     if sessions is None:
         sessions = _thread_local.sessions = {}
     if name not in sessions:
-        import onnxruntime as ort
-
-        sessions[name] = ort.InferenceSession(
-            str(SIGLIP_DIR / name),
-            sess_options=ort_runtime.session_options(),
-            providers=["CPUExecutionProvider"],
-        )
+        sessions[name] = ort_runtime.new_session(str(SIGLIP_DIR / name))
     return sessions[name]
 
 

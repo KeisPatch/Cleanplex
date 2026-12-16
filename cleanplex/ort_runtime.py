@@ -11,6 +11,11 @@ logger = get_logger(__name__)
 # Set by configure() when the scanner pool starts; 0 means "not configured yet".
 _intra_op_threads = 0
 
+# Video memory one CUDA session may take for its arena. NudeNet 320n needs well under 300 MB; the
+# cap keeps a session from growing into the room Plex's transcoder needs on the same card.
+GPU_MEM_LIMIT_BYTES = int(os.environ.get("CLEANPLEX_ORT_GPU_MEM_MB", "1024")) * 1024 * 1024
+_providers_logged = False
+
 
 def auto_threads(workers: int) -> int:
     """Threads per session that leave about one worker's share of cores for ffmpeg, Plex and the web UI."""
@@ -44,7 +49,52 @@ def session_options():
     # with decoding in between, so the spinning burned about 6x the CPU of the inference itself
     # (4.26 s against 0.64 s measured, one frame per 50 ms on 4 threads) for no gain (#147).
     options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    # The CPU arena keeps the largest buffers ever used for the life of the session; a scan's
+    # buffers are small and per frame, so plain malloc/free costs nothing and returns the memory.
+    options.enable_cpu_mem_arena = False
     return options
+
+
+def providers() -> list:
+    """Execution providers for a new session: the CPU unless CLEANPLEX_ORT_DEVICE=cuda (or auto)
+    and onnxruntime-gpu sees a GPU.
+
+    The CPU is the default on purpose. Measured on an RTX 2060 (2026-12-15), NudeNet 320n on CUDA
+    took 136 MB of video memory but added about 580 MB of ordinary memory for the CUDA runtime and
+    cuDNN to the process, against about 135 MB for the whole process on the CPU, where one 320-pixel
+    frame every few seconds costs a few milliseconds.
+    """
+    global _providers_logged
+    import onnxruntime as ort
+
+    chosen: list = ["CPUExecutionProvider"]
+    if os.environ.get("CLEANPLEX_ORT_DEVICE", "cpu") in ("cuda", "auto") and \
+            "CUDAExecutionProvider" in ort.get_available_providers():
+        chosen = [("CUDAExecutionProvider", {
+            "device_id": 0,
+            # Grow by what is asked for, not by doubling, so the arena stays near the real need.
+            "arena_extend_strategy": "kSameAsRequested",
+            "gpu_mem_limit": GPU_MEM_LIMIT_BYTES,
+        }), "CPUExecutionProvider"]
+    if not _providers_logged:
+        _providers_logged = True
+        logger.info("onnxruntime sessions run on %s", "the GPU (CUDA)" if len(chosen) > 1 else "the CPU")
+    return chosen
+
+
+def new_session(model_path: str):
+    """InferenceSession with the capped options and providers(); CPU only if CUDA cannot start it."""
+    import onnxruntime as ort
+
+    wanted = providers()
+    try:
+        return ort.InferenceSession(model_path, sess_options=session_options(), providers=wanted)
+    except Exception as exc:
+        if len(wanted) == 1:
+            raise
+        # A visible GPU whose CUDA or cuDNN libraries are missing: the CPU still works.
+        logger.warning("onnxruntime could not use the GPU (%s); this session runs on the CPU", exc)
+        return ort.InferenceSession(model_path, sess_options=session_options(), providers=["CPUExecutionProvider"])
 
 
 def lower_process_priority() -> int:
@@ -74,13 +124,11 @@ def limit_nudenet_threads(detector, model_path: str = "") -> None:
     session is rebuilt from the same file after construction.
     """
     try:
-        import onnxruntime as ort
-
         if not model_path:
             import nudenet
 
             model_path = os.path.join(os.path.dirname(nudenet.__file__), "320n.onnx")
-        detector.onnx_session = ort.InferenceSession(model_path, sess_options=session_options())
+        detector.onnx_session = new_session(model_path)
     except Exception as exc:
         # The uncapped session NudeDetector built still works; only CPU use suffers.
         logger.warning("Could not cap NudeNet threads: %s", exc)

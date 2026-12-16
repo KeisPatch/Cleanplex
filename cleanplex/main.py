@@ -9,7 +9,7 @@ import threading
 
 import uvicorn
 
-from . import ort_runtime
+from . import ml_process, ort_runtime, scanner
 from .logger import setup_logging, get_logger
 from .paths import DATA_DIR
 from . import database as db
@@ -176,6 +176,15 @@ async def _amain() -> None:
         ))
         logger.info("Plex Web with filtering: http://%s:%d/web", host, proxy_port)
 
+    # Pauses the scanner and stops the model processes before the container's memory limit is
+    # reached, so the kernel never has to kill something.
+    memory_guard = ml_process.MemoryGuard(
+        ml_process.MEMORY_LIMIT_MB,
+        on_trip=lambda: scanner.set_memory_pause(True),
+        on_clear=lambda: scanner.set_memory_pause(False),
+        processes=lambda: [*scanner.model_processes(), *word_align.model_processes()],
+    )
+
     # ── Run all loops concurrently ─────────────────────────────────────────
     # The web server owns the signal handlers: SIGTERM/SIGINT make server.serve() return.
     # The other loops never return on their own, so a plain gather() kept the process alive
@@ -188,6 +197,7 @@ async def _amain() -> None:
             ("session-watcher", session_watcher_loop(get_config, get_client)),
             ("library-watcher", library_watcher_loop(get_config, get_client)),
             ("scanner", scanner_loop(get_config)),
+            ("memory-guard", memory_guard.run()),
             ("hover-previews", hover_preview_loop(get_config, scanner_idle=_scanner_idle)),
             ("segment-cleanup", segment_cleanup_loop()),
             ("db-backup", db_backup_loop()),

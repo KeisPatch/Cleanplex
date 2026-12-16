@@ -186,3 +186,89 @@ def test_best_offset_finds_where_a_clip_sits_in_the_source():
 
 def test_best_offset_of_silence_scores_zero():
     assert stream_mute.best_offset(np.zeros(800), np.ones(8000)) == (0, 0.0)
+
+
+# ── GPU fallback and the model process (memory work, 2026-12-15) ──────────────
+
+class _Word:
+    def __init__(self, start, end, word):
+        self.start, self.end, self.word = start, end, word
+
+
+class _Seg:
+    def __init__(self, words):
+        self.words = words
+
+
+def test_whisper_falls_back_to_the_cpu_when_a_cuda_library_is_missing_at_run_time(monkeypatch):
+    """The model loaded on the GPU but every line failed on libcublas (onyx, 2026-12-15)."""
+    loads = []
+
+    class GpuModel:
+        def transcribe(self, samples, **kwargs):
+            def gen():
+                raise RuntimeError("Library libcublas.so.12 is not found or cannot be loaded")
+                yield  # pragma: no cover
+            return gen(), None
+
+    class CpuModel:
+        def transcribe(self, samples, **kwargs):
+            return iter([_Seg([_Word(0.5, 0.9, " hello")])]), None
+
+    def fake_load(name):
+        loads.append(word_align._gpu_state[0])
+        return GpuModel() if word_align._gpu_state[0] else CpuModel()
+
+    monkeypatch.setattr(word_align, "_gpu_state", [True])
+    monkeypatch.setattr(word_align, "_load_model", fake_load)
+
+    words = word_align.transcribe("small.en", np.zeros(10, dtype=np.float32), "", 1000)
+
+    assert words == [{"start_ms": 1500, "end_ms": 1900, "word": " hello"}]
+    assert loads == [True, False]
+    assert word_align.on_gpu() is False
+
+
+def test_a_gpu_only_tier_returns_none_without_a_gpu(monkeypatch):
+    monkeypatch.setattr(word_align, "_gpu_state", [False])
+    monkeypatch.setattr(word_align, "transcribe", lambda *a: pytest.fail("must not transcribe"))
+
+    assert word_align.transcribe_tier("medium.en", True, np.zeros(1), "", 0) is None
+
+
+def test_other_errors_are_not_mistaken_for_a_missing_gpu_library(monkeypatch):
+    class Broken:
+        def transcribe(self, samples, **kwargs):
+            raise ValueError("bad audio")
+
+    monkeypatch.setattr(word_align, "_gpu_state", [True])
+    monkeypatch.setattr(word_align, "_load_model", lambda name: Broken())
+
+    with pytest.raises(ValueError):
+        word_align.transcribe("small.en", np.zeros(1), "", 0)
+    assert word_align.on_gpu() is True
+
+
+@pytest.mark.usefixtures("setup_db")
+async def test_a_dying_whisper_process_leaves_the_line_for_the_next_run(monkeypatch):
+    from cleanplex import ml_process
+    vid = await _seed_line()
+
+    async def fake_audio(path):
+        return {"pos": 0, "centre": True}
+
+    async def fake_read(*args, **kwargs):
+        return np.zeros(10, dtype=np.float32)
+
+    async def dies(*args):
+        raise ml_process.ModelProcessDied("whisper model process died")
+
+    monkeypatch.setattr(word_align, "choose_audio", fake_audio)
+    monkeypatch.setattr(word_align, "read_audio", fake_read)
+    monkeypatch.setattr(word_align, "_run_tier", dies)
+    monkeypatch.setattr(word_align, "_wake", True)
+
+    await word_align._drain_versions()
+
+    assert await db.get_unresolved_lines() == []
+    assert len(await db.get_versions_needing_alignment(limit=50)) == 1

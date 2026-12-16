@@ -88,6 +88,8 @@ Rules for every layout:
 - Plex creates its certificate only after the server is claimed; until then Cleanplex waits and retries, and the web UI works.
 - To skip the front door entirely (scan and mark only) set `CLEANPLEX_FRONTDOOR=0`.
 - Updating: `docker compose pull && docker compose up -d`. The database lives in the `cleanplex-data` volume.
+- NVIDIA GPU: the image carries the CUDA 12 libraries (cuBLAS, cuDNN) Whisper needs. Give the container the card (`--runtime nvidia` with `NVIDIA_VISIBLE_DEVICES=all`, or `--gpus all`) and word timing runs on it; without one it runs on the CPU. Nudity detection stays on the CPU: on the GPU the CUDA runtime costs more memory (about 580 MB) than the whole detector does on the CPU. Build with `--build-arg CLEANPLEX_GPU=0` for a smaller image.
+- Memory: the models run in child processes and a memory guard pauses scanning before the limit (`CLEANPLEX_MEMORY_LIMIT_MB`, default 3300, made for `--memory 4g`). Scanning starts one worker instead of the configured number while the host has under 3 GB free.
 
 ### Advanced: install from source
 
@@ -664,6 +666,13 @@ Titles can be marked as **ignored** to skip them during background scans:
 | `CLEANPLEX_NGINX` | `nginx` | nginx binary used to reload the front door when Plex renews its certificate |
 | `SEXSCENE_DETECTOR` | `0` | `1` turns on the intimate-scene detector for newly added titles and lets it write segments (see Intimate scenes) |
 | `ANTHROPIC_API_KEY` | none | Lets the scene detector ask Claude whether a scene's dialogue matters to the story; without it every scene is skipped, never blanked |
+| `CLEANPLEX_MODEL_PROCESS` | `0` (`1` in the image) | `1` loads the detection models and Whisper only in child processes, one copy for all scan workers. If one runs out of memory, only that child dies: the scan is re-queued and the web UI, stream proxy and front door keep running |
+| `CLEANPLEX_MEMORY_LIMIT_MB` | `3300` | Memory guard: when the app and its child processes together use more than this, scanning pauses, the model processes stop and the log says so; scanning resumes after at least 5 minutes, once usage is under 80 % of the limit. Set it a little under the container's `--memory`. `0` turns the guard off |
+| `CLEANPLEX_MODEL_RECYCLE_MB` | `1500` | A model process still holding more than this after a title is replaced by a fresh one |
+| `CLEANPLEX_ORT_DEVICE` | `cpu` | `cuda` (or `auto`) runs NudeNet and SigLIP on the GPU, if onnxruntime-gpu is installed in place of onnxruntime (not in the image) |
+| `CLEANPLEX_ORT_GPU_MEM_MB` | `1024` | Most video memory one onnxruntime session may take, leaving the rest of the card to Plex's transcoder |
+| `HAYAA_WHISPER_DEVICE` | `auto` | `cpu`, `cuda` or `auto` for word timing. On a GPU whose CUDA libraries fail at run time, Whisper switches to the CPU by itself |
+| `HAYAA_WHISPER_THREADS` | `4` | CPU threads one Whisper transcription may use |
 
 ## Troubleshooting
 

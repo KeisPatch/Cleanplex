@@ -91,3 +91,45 @@ def test_a_refused_priority_change_does_not_raise(monkeypatch):
     monkeypatch.delenv("CLEANPLEX_NICE", raising=False)
     with patch.object(ort_runtime.os, "nice", side_effect=OSError("denied")):
         assert ort_runtime.lower_process_priority() == 0
+
+
+# ── GPU sessions (memory work, 2026-12-15) ────────────────────────────────────
+
+def test_sessions_stay_on_the_cpu_by_default(monkeypatch):
+    monkeypatch.delenv("CLEANPLEX_ORT_DEVICE", raising=False)
+    with patch("onnxruntime.get_available_providers", return_value=["CUDAExecutionProvider", "CPUExecutionProvider"]):
+        assert ort_runtime.providers() == ["CPUExecutionProvider"]
+
+
+def test_sessions_use_cuda_first_when_asked_and_onnxruntime_gpu_sees_one(monkeypatch):
+    monkeypatch.setenv("CLEANPLEX_ORT_DEVICE", "cuda")
+    with patch("onnxruntime.get_available_providers", return_value=["CUDAExecutionProvider", "CPUExecutionProvider"]):
+        chosen = ort_runtime.providers()
+    assert chosen[0][0] == "CUDAExecutionProvider" and chosen[-1] == "CPUExecutionProvider"
+    assert chosen[0][1]["gpu_mem_limit"] == ort_runtime.GPU_MEM_LIMIT_BYTES
+
+
+def test_cpu_setting_keeps_sessions_off_the_gpu(monkeypatch):
+    monkeypatch.setenv("CLEANPLEX_ORT_DEVICE", "cpu")
+    with patch("onnxruntime.get_available_providers", return_value=["CUDAExecutionProvider", "CPUExecutionProvider"]):
+        assert ort_runtime.providers() == ["CPUExecutionProvider"]
+
+
+def test_a_session_cuda_cannot_start_is_built_on_the_cpu(monkeypatch):
+    monkeypatch.setenv("CLEANPLEX_ORT_DEVICE", "cuda")
+    calls = []
+
+    def session(path, sess_options=None, providers=None):
+        calls.append(providers)
+        if len(providers) > 1:
+            raise RuntimeError("libcudnn.so.9: cannot open shared object file")
+        return "cpu-session"
+
+    with patch("onnxruntime.get_available_providers", return_value=["CUDAExecutionProvider", "CPUExecutionProvider"]), \
+         patch("onnxruntime.InferenceSession", side_effect=session):
+        assert ort_runtime.new_session("/models/320n.onnx") == "cpu-session"
+    assert calls[-1] == ["CPUExecutionProvider"]
+
+
+def test_session_options_drop_the_cpu_arena():
+    assert ort_runtime.session_options().enable_cpu_mem_arena is False

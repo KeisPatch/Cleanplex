@@ -12,12 +12,16 @@ the review list. Enforcement only acts on word-level (or hand-placed) language s
 title's language filtering is "available" only once none of its lines is left unplaced
 (db.get_filtering_status).
 
-Whisper runs locally (CTranslate2): on the GPU when one is visible, else on the CPU with int8.
+Whisper runs locally (CTranslate2): on the GPU when one is visible and its CUDA libraries load,
+else on the CPU with int8. With CLEANPLEX_MODEL_PROCESS=1 it runs in its own child process
+(ml_process), started for a drain and stopped when the drain ends, so the web server never holds a
+Whisper model or a CUDA context.
 """
 
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import os
 import re
@@ -26,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import database as db
-from . import events, plex_summary
+from . import events, ml_process, plex_summary
 from .frame_extractor import _FFMPEG_BIN, _FFPROBE_BIN
 from .logger import get_logger
 from .paths import DATA_DIR
@@ -88,10 +92,13 @@ def _load_model(name: str):
             return model
         from faster_whisper import WhisperModel  # optional dependency, imported on first use
 
-        # One model in memory at a time: a tier that needs another model replaces the loaded one.
-        _models.clear()
-        WHISPER_DIR.mkdir(parents=True, exist_ok=True)
         device = "cuda" if on_gpu() else "cpu"
+        # On the CPU one model at a time: a tier that needs another replaces the loaded one. On the
+        # GPU both stay (they live in video memory): the tiers alternate line by line, and reloading
+        # medium.en for every line churned 1.5 GB each time.
+        if device == "cpu":
+            _models.clear()
+        WHISPER_DIR.mkdir(parents=True, exist_ok=True)
         try:
             model = WhisperModel(name, device=device, compute_type="auto" if device == "cuda" else "int8",
                                  cpu_threads=CPU_THREADS, num_workers=1, download_root=str(WHISPER_DIR))
@@ -103,6 +110,10 @@ def _load_model(name: str):
             model = WhisperModel(name, device="cpu", compute_type="int8", cpu_threads=CPU_THREADS,
                                  num_workers=1, download_root=str(WHISPER_DIR))
         _models[name] = model
+        # CTranslate2 reads the weights into host memory before moving them to the GPU; glibc keeps
+        # those pages after they are freed (1.9 GB held with medium.en on the GPU, 2026-12-15).
+        gc.collect()
+        ml_process.malloc_trim()
         return model
 
 
@@ -252,14 +263,32 @@ async def read_audio(file_path: str, audio: dict, start_ms: int, end_ms: int, ce
     return np.frombuffer(out, dtype=np.int16).astype(np.float32) / 32768.0
 
 
+def _gpu_library_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(name in text for name in ("cublas", "cudnn", "cuda", "libcu"))
+
+
 def transcribe(model_name: str, samples, prompt: str, offset_ms: int) -> list[dict]:
     """Blocking: Whisper words of *samples* as {"start_ms", "end_ms", "word"} in file time."""
     model = _load_model(model_name)
-    segments, _ = model.transcribe(
-        samples, language="en", word_timestamps=True, beam_size=5,
-        # The subtitle line steers spelling (names, slang) without forcing it.
-        initial_prompt=prompt or None, condition_on_previous_text=False, vad_filter=False,
-    )
+    kwargs = dict(language="en", word_timestamps=True, beam_size=5,
+                  # The subtitle line steers spelling (names, slang) without forcing it.
+                  initial_prompt=prompt or None, condition_on_previous_text=False, vad_filter=False)
+    try:
+        segments, _ = model.transcribe(samples, **kwargs)
+        segments = list(segments)  # decoding is lazy: a missing CUDA library fails here, not above
+    except Exception as exc:
+        # A model can load on the GPU and still fail on its first run when a CUDA library (cuBLAS,
+        # cuDNN) is missing: every line then failed (2026-12-15). Fall back to the CPU for good.
+        if not (on_gpu() and _gpu_library_error(exc)):
+            raise
+        logger.warning("Whisper failed on the GPU (%s); using the CPU from now on", exc)
+        with _model_lock:
+            _gpu_state[0] = False
+            _models.clear()
+        model = _load_model(model_name)
+        segments, _ = model.transcribe(samples, **kwargs)
+        segments = list(segments)
     words = []
     for seg in segments:
         for w in seg.words or ():
@@ -277,18 +306,20 @@ async def place_line(file_path: str, audio: dict, segment: dict, pattern: re.Pat
     if not expected:
         return None
     for tier in TIERS:
-        if tier.gpu_only and not on_gpu():
-            continue
         if tier.centre and not audio.get("centre") and tier is not TIERS[0]:
             continue  # the same as an earlier whole-mix attempt
         start = max(0, int(segment["start_ms"]) - tier.margin_ms)
         end = int(segment["end_ms"]) + tier.margin_ms
         try:
             samples = await read_audio(file_path, audio, start, end, tier.centre)
-            words = await asyncio.to_thread(transcribe, tier.model, samples, segment.get("cue_text") or "", start)
+            words = await _run_tier(tier, samples, segment.get("cue_text") or "", start)
+        except ml_process.ModelProcessDied:
+            raise  # not this line's fault (memory guard or an OOM kill): retried on the next drain
         except Exception as exc:
             logger.warning("Word timing failed for line at %d ms (%s): %s", segment["start_ms"], tier.model, exc)
             continue
+        if words is None:
+            continue  # a GPU-only tier where Whisper has no GPU
         found = find_words(words, pattern, expected)
         if len(found) >= len(expected):
             return found
@@ -335,6 +366,35 @@ _worker: asyncio.Task | None = None
 _wake = False
 
 
+def transcribe_tier(model_name: str, gpu_only: bool, samples, prompt: str, offset_ms: int) -> list[dict] | None:
+    """Blocking: transcribe() for one tier, or None when the tier needs a GPU Whisper does not have.
+
+    Decided where Whisper runs (the model process), so the web server never probes CUDA itself.
+    """
+    if gpu_only and not on_gpu():
+        return None
+    return transcribe(model_name, samples, prompt, offset_ms)
+
+
+# Whisper's child process in model-process mode; stopped when a drain ends.
+_whisper_process: ml_process.ModelProcess | None = None
+
+
+def model_processes() -> list[ml_process.ModelProcess]:
+    """Whisper's model process, for the memory guard (empty when Whisper runs in a thread)."""
+    return [_whisper_process] if _whisper_process is not None else []
+
+
+async def _run_tier(tier: Tier, samples, prompt: str, offset_ms: int) -> list[dict] | None:
+    global _whisper_process
+    if ml_process.enabled():
+        if _whisper_process is None:
+            # Stopped explicitly when a drain ends; the idle timeout is only a backstop.
+            _whisper_process = ml_process.ModelProcess("whisper", idle_release_s=300.0)
+        return await _whisper_process.run(transcribe_tier, tier.model, tier.gpu_only, samples, prompt, offset_ms)
+    return await asyncio.to_thread(transcribe_tier, tier.model, tier.gpu_only, samples, prompt, offset_ms)
+
+
 def schedule() -> None:
     """Make sure the worker runs; it drains every version with unplaced lines, then exits."""
     global _worker, _wake
@@ -346,6 +406,15 @@ def schedule() -> None:
 
 
 async def _drain() -> None:
+    try:
+        await _drain_versions()
+    finally:
+        # Nothing left to place: free the Whisper model (and its CUDA context) until the next drain.
+        if _whisper_process is not None:
+            _whisper_process.release("word timing done")
+
+
+async def _drain_versions() -> None:
     global _wake
     while _wake:
         _wake = False
@@ -354,6 +423,12 @@ async def _drain() -> None:
             _wake = True
             try:
                 await align_version(version)
+            except ml_process.ModelProcessDied:
+                # Its lines stay 'line' and are picked up by the next schedule() (startup, or after
+                # the next subtitle scan); carrying on now would only restart the process that died.
+                logger.warning("Whisper's process died during '%s'; word timing stops until the next run",
+                               version.get("title"))
+                return
             except Exception as exc:  # one unreadable file must not stop the rest
                 logger.warning("Word timing failed for '%s': %s", version.get("title"), exc)
                 await db.mark_version_lines_unresolved(version["version_id"])
