@@ -304,6 +304,32 @@ def score_frame(jpeg_bytes: bytes, enabled_labels: set[str]) -> tuple[float, str
     return score, label
 
 
+# Bra-versus-bare check (scanner._bra_check): NudeNet tags a woman in a bra as FEMALE_BREAST_EXPOSED
+# often enough to matter, and SigLIP separates the two well when asked only that question.
+BREAST_EXPOSED_PROMPTS = ["bare female breasts", "exposed female nipples"]
+BREAST_COVERED_PROMPTS = ["breasts covered by a bra", "breasts covered by a bikini top"]
+
+
+def breast_cover_scores(jpeg_bytes: bytes) -> tuple[float, float] | None:
+    """Return (exposed, covered) for one frame: the probability of the best exposed phrase and of
+    the best covered phrase, softmaxed over the four. None if the frame cannot be scored. Blocking."""
+    try:
+        return breast_cover_scores_for_embedding(embed_frame(jpeg_bytes))
+    except Exception as exc:
+        logger.debug("SigLIP bra check error: %s", exc)
+        return None
+
+
+def breast_cover_scores_for_embedding(image: np.ndarray) -> tuple[float, float]:
+    """breast_cover_scores for a normalized image embedding (embed_frame's output). Blocking."""
+    embeddings = _prompt_embeddings(BREAST_EXPOSED_PROMPTS + BREAST_COVERED_PROMPTS)
+    logits = LOGIT_SCALE * (image.astype(np.float32) @ embeddings.T)
+    probs = np.exp(logits - logits.max())
+    probs /= probs.sum()
+    n = len(BREAST_EXPOSED_PROMPTS)
+    return float(probs[:n].max()), float(probs[n:].max())
+
+
 def embed_frame(jpeg_bytes: bytes) -> np.ndarray:
     """Return the normalized SigLIP image embedding of one frame (768 floats). Blocking; raises on a bad frame."""
     image = _session("vision_model.onnx").run(["pooler_output"], {"pixel_values": preprocess(jpeg_bytes)})[0]

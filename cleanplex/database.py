@@ -523,6 +523,7 @@ DEFAULT_SETTINGS = {
     "siglip_threshold": "0.3",
     # Consecutive SigLIP-only frames needed before a segment is written.
     "siglip_min_hits": "2",
+    "bra_check_margin": "0.10",
     # Use the host's hardware video decoder for scans when it has one (#107).
     "hw_decode": "1",
     "scan_window_start": "23:00",
@@ -702,6 +703,10 @@ async def init_db() -> None:
             # cluster, 0 when only one did, NULL for segments stored before this was recorded.
             "ALTER TABLE segments ADD COLUMN corroborated INTEGER",
             "ALTER TABLE removed_segments ADD COLUMN corroborated INTEGER",
+            # What a detector check changed on a segment, e.g. the bra check turning NudeNet's
+            # FEMALE_BREAST_EXPOSED into FEMALE_BREAST_COVERED (the original label and scores).
+            "ALTER TABLE segments ADD COLUMN detector_note TEXT DEFAULT ''",
+            "ALTER TABLE removed_segments ADD COLUMN detector_note TEXT DEFAULT ''",
         ]
         for stmt in migrations:
             try:
@@ -1024,6 +1029,8 @@ async def init_db() -> None:
                         (severity_for_labels(row["labels"]), row["labels"]),
                     )
             await conn.execute("INSERT INTO settings(key, value) VALUES('belly_severity_low', '1')")
+
+        await _migrate_breast_covered_medium(conn)
 
         for key, value in DEFAULT_SETTINGS.items():
             await conn.execute(
@@ -1751,7 +1758,7 @@ async def get_verifier_training_rows(max_kept_per_group: int) -> list[dict]:
 _SEGMENT_COLS = (
     "id, plex_guid, version_id, title, start_ms, end_ms, confidence, thumbnail_path, created_at, labels, category, severity, "
     "action, channel, source, language, detector, false_positive, hover_status, thumbnail_ms, refined_at, "
-    "corroborated"
+    "corroborated, detector_note"
 )
 
 
@@ -2406,6 +2413,7 @@ async def insert_segment(
     false_positive: int = 0,
     version_id: int | None = None,
     corroborated: int | None = None,
+    detector_note: str = "",
 ) -> int:
     """Insert one segment and return its row id; false_positive 2 stores a verifier rejection (inactive, undoable).
 
@@ -2421,10 +2429,11 @@ async def insert_segment(
             vid = int(vrow["id"]) if vrow else 0
         cursor = await conn.execute(
             "INSERT INTO segments(plex_guid, version_id, title, start_ms, end_ms, confidence, thumbnail_path, "
-            "labels, category, severity, action, channel, source, detector, thumbnail_ms, false_positive, corroborated) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "labels, category, severity, action, channel, source, detector, thumbnail_ms, false_positive, corroborated, "
+            "detector_note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (plex_guid, vid, title, start_ms, end_ms, confidence, thumbnail_path, labels,
-             category, severity, action, channel, source, detector, thumbnail_ms, false_positive, corroborated),
+             category, severity, action, channel, source, detector, thumbnail_ms, false_positive, corroborated,
+             detector_note),
         )
         segment_id = cursor.lastrowid
         # A rescan rewrites segments, so a window the user already marked as a false
@@ -5594,3 +5603,29 @@ async def get_guids_without_advisory(max_age_days: int, limit: int) -> list[dict
             (f"-{int(max_age_days)} days", limit),
         )
         return [dict(r) for r in rows]
+
+
+async def _migrate_breast_covered_medium(conn) -> int:
+    """FEMALE_BREAST_COVERED moved from low to medium: re-derive severity, once, for scanner and
+    SigLIP segments whose labels include it. Only severity changes, so a hand relabel's corrected
+    labels stand (its severity follows them, as relabel_segment derives it); imported segments
+    keep their author's severity. Returns rows changed (0 once done)."""
+    done = await (await conn.execute(
+        "SELECT 1 FROM settings WHERE key='breast_covered_severity_medium'"
+    )).fetchone()
+    if done:
+        return 0
+    changed = 0
+    for table in ("segments", "removed_segments"):
+        label_sets = await conn.execute_fetchall(
+            f"SELECT DISTINCT labels FROM {table} WHERE source IN ('scanner','siglip') "
+            "AND labels LIKE '%FEMALE_BREAST_COVERED%'"
+        )
+        for row in label_sets:
+            cur = await conn.execute(
+                f"UPDATE {table} SET severity=? WHERE source IN ('scanner','siglip') AND labels=? AND severity != ?",
+                (severity_for_labels(row["labels"]), row["labels"], severity_for_labels(row["labels"])),
+            )
+            changed += cur.rowcount
+    await conn.execute("INSERT INTO settings(key, value) VALUES('breast_covered_severity_medium', '1')")
+    return changed

@@ -49,6 +49,7 @@ class SettingsPayload(BaseModel):
     siglip_enabled: Literal["0", "1"] | None = None
     siglip_threshold: str | None = Field(None, pattern=r"^(0(\.\d+)?|1(\.0+)?)$")
     siglip_min_hits: str | None = Field(None, pattern=r"^[1-9]$")
+    bra_check_margin: str | None = Field(None, pattern=r"^(0(\.\d+)?|1(\.0+)?)$")
     ignore_credits: Literal["0", "1"] | None = None
     verifier_loss_pct: Literal["0", "5", "10", "20"] | None = None
     # 0 (off) or 100-5000 ms; finer is slower on every flagged segment.

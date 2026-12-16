@@ -18,7 +18,7 @@ from cleanplex.importers._common import DETECTOR_LABELS, LABEL_SEVERITY, severit
     ("ANUS_EXPOSED", "medium"),
     ("BUTTOCKS_EXPOSED", "medium"),
     ("BELLY_EXPOSED", "low"),
-    ("FEMALE_BREAST_COVERED", "low"),
+    ("FEMALE_BREAST_COVERED", "medium"),
     ("BUTTOCKS_COVERED,FEMALE_GENITALIA_COVERED", "low"),
     ("FACE_FEMALE", "minimal"),
     ("MALE_BREAST_EXPOSED", "minimal"),
@@ -47,7 +47,7 @@ def _fires(labels: str, level: int) -> bool:
 @pytest.mark.parametrize("labels, skipped_at", [
     ("MALE_BREAST_EXPOSED", {4}),
     ("FEET_EXPOSED", {4}),
-    ("FEMALE_BREAST_COVERED", {3, 4}),
+    ("FEMALE_BREAST_COVERED", {2, 3, 4}),
     ("BELLY_EXPOSED", {3, 4}),
     ("BUTTOCKS_EXPOSED", {2, 3, 4}),
     ("ANUS_EXPOSED", {2, 3, 4}),
@@ -110,7 +110,7 @@ async def test_init_db_rederives_detector_severity_once_and_spares_imports():
     await db.init_db()
 
     assert (await db.get_segment_by_id(scanner_seg))["severity"] == "high"
-    assert (await db.get_segment_by_id(covered))["severity"] == "low"
+    assert (await db.get_segment_by_id(covered))["severity"] == "medium"
     assert (await db.get_segment_by_id(imported))["severity"] == "high"
 
     # Marked as done: a user's later edit is not overwritten by the next startup.

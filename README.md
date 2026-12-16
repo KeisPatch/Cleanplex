@@ -193,6 +193,7 @@ All configuration is done via the **web UI** at `http://your-server:7979/setting
 | False-positive verifier | off | Filters detections that look like ones you rejected; train it and pick a level (5/10/20% of good segments you accept losing) in Settings → SigLIP Fallback. Stored in `verifier_loss_pct`, model in `models/verifier.npz`. See [Detection Pipeline](#detection-pipeline-and-accuracy) |
 | Ignore end credits | on | SigLIP is not run on frames at or after the title's Plex credits marker, since text-heavy credit screens are read as nudity. NudeNet still runs. No marker, no effect |
 | Inference threads | 0 (auto) | onnxruntime threads per scan worker (`inference_threads`, API only). Auto leaves about one worker's share of CPU free for Plex and the web UI |
+| Bra check margin | 0.10 | How far SigLIP's "covered" phrase must beat its "bare" one to store a NudeNet exposed-breast hit as covered breast (`bra_check_margin`). Needs SigLIP |
 | SigLIP Consecutive Frames | 2 | SigLIP-only hits must repeat on this many consecutive sampled frames before a segment is created |
 | Segment Merge Gap | 12000 ms | Flagged frames closer than this are merged into one segment |
 | Minimum Hits Per Segment | 1 | Flagged frames a cluster needs to be kept. Raise it to cut false positives |
@@ -282,12 +283,19 @@ changing one category never affects the others.
 **Scanner segments get their severity from the detected label**, so a level has a concrete meaning
 for nudity:
 
-| Detected | Severity | Skipped at level |
+| Detected | Severity | Skipped at |
 |---|---|---|
-| Exposed genitalia, exposed female breast | high | 1, 2, 3, 4 |
-| Exposed buttocks, anus | medium | 2, 3, 4 |
-| Exposed belly, covered genitalia, covered female breast | low | 3, 4 |
-| Everything else: other covered parts, feet, armpits, faces, male chest | minimal | 4 |
+| Exposed genitalia, exposed female breast | high | Severe only (1) and every level above |
+| Exposed buttocks, anus, covered female breast (bra, bikini top) | medium | Moderate and up (2), Mild and up (3), Everything (4) |
+| Exposed belly, covered genitalia | low | Mild and up (3), Everything (4) |
+| Everything else: other covered parts, feet, armpits, faces, male chest | minimal | Everything (4) |
+
+NudeNet sometimes calls a woman in a bra "exposed female breast". With SigLIP on, every such
+segment's peak frame is also asked only "bare or covered?" ("bare female breasts", "exposed female
+nipples" against "breasts covered by a bra", "breasts covered by a bikini top"); when a covered
+phrase wins by the **Bra check margin** (0.10 by default, Settings → SigLIP Fallback,
+`bra_check_margin`) the segment is stored as covered female breast, with the original label and
+both scores kept in its detector note and the log. Without SigLIP nothing changes.
 
 Imported skip files use MovieContentFilter's low, medium and high, which keep their order.
 

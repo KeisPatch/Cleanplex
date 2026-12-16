@@ -45,8 +45,8 @@ PROGRESS_EVENT_INTERVAL_S = 2.0
 # Revision of what a scan produces. Bump it when a change means existing results are worth
 # redoing (thresholds, prompts, severity, thumbnails and bounds), so "rescan outdated titles"
 # can find what an older scanner finished (#138). 1: per-label thresholds, credits skip, SigLIP
-# credit prompts. 2: severity from labels. 3: dense re-sample of flagged windows.
-SCAN_VERSION = 4
+# credit prompts. 2: severity from labels. 3: dense re-sample of flagged windows. 5: SigLIP bra check on NudeNet exposed-breast hits.
+SCAN_VERSION = 5
 
 # Detection models are cached per thread (threading.local), so the number of
 # threads running inference is the number of model copies held in memory. A pool
@@ -692,6 +692,24 @@ def _segment_source(nudenet_hits: int, hit_count: int, max_siglip_run: int,
     return "siglip" if max_siglip_run >= siglip_min_hits else None
 
 
+def bra_check_decision(scores: tuple[float, float] | None, margin: float) -> bool:
+    """True when SigLIP's best "covered" phrase beats its best "bare" phrase by at least margin."""
+    if not scores:
+        return False
+    exposed, covered = scores
+    return covered - exposed >= margin
+
+
+def downgrade_exposed_breast(labels: list[str]) -> list[str]:
+    """FEMALE_BREAST_EXPOSED becomes FEMALE_BREAST_COVERED, order kept, no duplicate."""
+    out: list[str] = []
+    for label in labels:
+        label = "FEMALE_BREAST_COVERED" if label == "FEMALE_BREAST_EXPOSED" else label
+        if label not in out:
+            out.append(label)
+    return out
+
+
 def _cluster_frames(
     flagged_ms: list[int],
     gap_ms: int = 15_000,
@@ -959,6 +977,7 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
         enabled_labels = set(config.scan_labels) if config.scan_labels else set()
         nudenet_model, nudenet_model_path, custom_model, siglip_on = await prepare_detectors(config, title)
         siglip_min_hits = max(1, int(getattr(config, "siglip_min_hits", 2)))
+        bra_margin = float(getattr(config, "bra_check_margin", 0.10))
 
         # Frames from here on are credits: SigLIP reads text-heavy screens as nudity,
         # so it skips them while NudeNet keeps looking (a post-credits scene counts).
@@ -1089,8 +1108,20 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
                     thumb_full.write_bytes(cluster_best_jpeg)
                     thumb_path = str(thumb_full)
 
+                # Bra check: NudeNet calls a bra FEMALE_BREAST_EXPOSED often enough to matter. With
+                # SigLIP available, ask it only "bare or covered?" on the cluster's peak frame (the
+                # frame whose labels the segment carries); without it nothing changes.
+                detector_note = ""
+                bra_scores = None
+                if (source == "scanner" and siglip_on and cluster_best_jpeg
+                        and "FEMALE_BREAST_EXPOSED" in cluster_detected_labels):
+                    bra_scores = await _infer(siglip_detector.breast_cover_scores, cluster_best_jpeg)
+                    if bra_check_decision(bra_scores, bra_margin):
+                        cluster_detected_labels = downgrade_exposed_breast(cluster_detected_labels)
+                        detector_note = (f"bra check: NudeNet said FEMALE_BREAST_EXPOSED; SigLIP bare "
+                                         f"{bra_scores[0]:.2f}, covered {bra_scores[1]:.2f}")
                 labels_str = ",".join(cluster_detected_labels)
-                await db.insert_segment(
+                seg_id = await db.insert_segment(
                     plex_guid=plex_guid,
                     title=title,
                     start_ms=cluster_start_ms,
@@ -1111,7 +1142,12 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
                     # Both detectors saw it: NudeNet on some frames, SigLIP (which only looks at
                     # frames NudeNet passed over) on others. The nudity gate's PG-13 rule reads this.
                     corroborated=int(cluster_nudenet_hits > 0 and cluster_max_siglip_run > 0),
+                    detector_note=detector_note,
                 )
+                if detector_note:
+                    logger.info("Bra check: segment %d of %s FEMALE_BREAST_EXPOSED -> FEMALE_BREAST_COVERED "
+                                "(SigLIP bare %.3f, covered %.3f, margin %.2f)",
+                                seg_id, title, bra_scores[0], bra_scores[1], bra_margin)
                 if not rejected:
                     segments_inserted += 1
                 events.publish("segments_changed", guid=plex_guid)

@@ -492,6 +492,7 @@ async def get_segments_batch(data: dict):
             "language": seg.get("language") or "",
             "source": seg.get("source") or "scanner",
             "detector": seg.get("detector") or "",
+            "detector_note": seg.get("detector_note") or "",
             **_state_fields(seg),
         })
     return Response(
@@ -558,6 +559,7 @@ async def get_segments_for_title(plex_guid: str, version_id: int | None = None):
             "language": seg.get("language") or "",
             "source": seg.get("source") or "scanner",
             "detector": seg.get("detector") or "",
+            "detector_note": seg.get("detector_note") or "",
             **_state_fields(seg),
         })
     return Response(

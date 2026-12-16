@@ -44,6 +44,7 @@ interface Settings {
   siglip_enabled: string
   siglip_threshold: string
   siglip_min_hits: string
+  bra_check_margin: string
   ignore_credits: string
   verifier_loss_pct: string
   label_thresholds: string
@@ -104,6 +105,7 @@ const DEFAULT: Settings = {
   siglip_enabled: '0',
   siglip_threshold: '0.3',
   siglip_min_hits: '2',
+  bra_check_margin: '0.10',
   ignore_credits: '1',
   verifier_loss_pct: '0',
   label_thresholds: '{}',
@@ -640,6 +642,9 @@ export default function SettingsPage() {
                   </Field>
                   <Field label={t('settings_siglip_min_hits')} hint={t('settings_siglip_min_hits_hint')}>
                     <input type="number" min="1" max="6" step="1" value={form.siglip_min_hits} onChange={set('siglip_min_hits')} disabled={siglipOff} className={numCls} />
+                  </Field>
+                  <Field label={t('settings_bra_margin')} hint={t('settings_bra_margin_hint')}>
+                    <input type="number" min="0" max="1" step="0.05" value={form.bra_check_margin} onChange={set('bra_check_margin')} disabled={siglipOff} className={numCls} />
                   </Field>
                   {checkbox('ignore_credits', t('settings_ignore_credits'), undefined, siglipOff)}
                   <div>

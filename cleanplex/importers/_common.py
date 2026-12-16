@@ -53,7 +53,8 @@ DETECTOR_LABELS = (
 # medium and up, 1 only high, 0 nothing (#126, #230). Labels not listed are minimal
 # (covered buttocks, anus and belly, feet, armpits, faces, male breast). A bare belly is
 # low, not medium: it is everyday swimwear and gym footage, so level 2 (which still skips
-# bare buttocks) leaves it alone and only levels 3 and 4 skip it.
+# bare buttocks) leaves it alone and only levels 3 and 4 skip it. A covered breast (bra,
+# bikini top, lingerie) is medium: level 2 skips it with bare buttocks, level 1 does not.
 LABEL_SEVERITY = {
     "FEMALE_GENITALIA_EXPOSED": "high",
     "MALE_GENITALIA_EXPOSED": "high",
@@ -62,7 +63,7 @@ LABEL_SEVERITY = {
     "ANUS_EXPOSED": "medium",
     "BELLY_EXPOSED": "low",
     "FEMALE_GENITALIA_COVERED": "low",
-    "FEMALE_BREAST_COVERED": "low",
+    "FEMALE_BREAST_COVERED": "medium",
 }
 SEVERITY_RANK = {"minimal": 1, "low": 2, "medium": 3, "high": 4}
 MAX_LEVEL = 4
