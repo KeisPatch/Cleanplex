@@ -5629,3 +5629,29 @@ async def _migrate_breast_covered_medium(conn) -> int:
             changed += cur.rowcount
     await conn.execute("INSERT INTO settings(key, value) VALUES('breast_covered_severity_medium', '1')")
     return changed
+
+
+async def get_thumbnail_source(segment_id: int) -> dict | None:
+    """Return what rebuilding a segment's thumbnail needs, or None if the segment is missing.
+
+    {id, plex_guid, start_ms, end_ms, thumbnail_ms, thumbnail_path, file_path, part_files}: the file
+    and parts of the segment's version, else of its title.
+    """
+    async with get_connection() as conn:
+        row = await (await conn.execute(
+            "SELECT s.id, s.plex_guid, s.start_ms, s.end_ms, s.thumbnail_ms, s.thumbnail_path, "
+            "COALESCE(v.file_path, j.file_path) AS file_path, "
+            "COALESCE(NULLIF(v.part_files, ''), j.part_files) AS part_files "
+            "FROM segments s LEFT JOIN title_versions v ON v.id = s.version_id "
+            "LEFT JOIN scan_jobs j ON j.plex_guid = s.plex_guid WHERE s.id=?",
+            (segment_id,),
+        )).fetchone()
+        return dict(row) if row else None
+
+
+async def set_segment_thumbnail_path(segment_id: int, path: str) -> bool:
+    """Point a segment at a rebuilt thumbnail file; False if the segment is missing."""
+    async with get_connection() as conn:
+        cur = await conn.execute("UPDATE segments SET thumbnail_path=? WHERE id=?", (path, segment_id))
+        await conn.commit()
+        return cur.rowcount > 0

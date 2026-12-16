@@ -13,6 +13,7 @@ from contextlib import aclosing
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from .paths import DATA_DIR
 from typing import TYPE_CHECKING
 
 import httpx
@@ -38,8 +39,8 @@ _thread_local = threading.local()
 # per-thread detector instances (NudeNet is not thread-safe to share).
 _model_download_lock = asyncio.Lock()
 
-THUMBNAILS_DIR: Path = Path.home() / ".cleanplex" / "thumbnails"
-MODELS_DIR: Path = Path.home() / ".cleanplex" / "models"
+THUMBNAILS_DIR: Path = DATA_DIR / "thumbnails"
+MODELS_DIR: Path = DATA_DIR / "models"
 # Minimum gap between scan_progress events per scan; the UI bar needs no finer.
 PROGRESS_EVENT_INTERVAL_S = 2.0
 # Revision of what a scan produces. Bump it when a change means existing results are worth

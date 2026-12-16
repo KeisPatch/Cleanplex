@@ -590,7 +590,7 @@ Everything lives in the data folder (`~/.cleanplex`, or `CLEANPLEX_DATA`):
 | Path | What | Housekeeping |
 |---|---|---|
 | `cleanplex.db` | The database (SQLite, WAL) | A consistent backup is written to `backups/` once a day (5 minutes after startup if none is under a day old); the newest 7 are kept. Manual `cleanplex.db.bak-*` copies are trimmed to the newest 3 |
-| `thumbnails/`, `hover/`, `feedback/` | Segment thumbnails, hover previews, false-positive frames | Removed with their segment; a sweep at startup and every 6 hours removes unreferenced files |
+| `thumbnails/`, `hover/`, `feedback/` | Segment thumbnails, hover previews, false-positive frames | Removed with their segment; a sweep at startup and every 6 hours removes unreferenced files. A thumbnail whose file is missing is cut again from the video the first time it is shown |
 | `posters/` | Cached Plex posters | Refreshed after 7 days; the sweep deletes ones untouched for 30 days |
 | `previews/` | On-demand segment preview clips | The sweep deletes clips older than 14 days and the oldest first once the folder passes 500 MB; they are re-rendered when played |
 | `models/` | NudeNet 640m, SigLIP and the verifier | Kept |
@@ -644,7 +644,7 @@ Titles can be marked as **ignored** to skip them during background scans:
 
 | Variable | Default | Description |
 |---|---|---|
-| `CLEANPLEX_DATA` | `~/.cleanplex` | Data directory for DB and thumbnails |
+| `CLEANPLEX_DATA` | `~/.cleanplex` | Data directory for everything kept: database, thumbnails, hover previews, feedback frames, models and caches. The Docker image sets it to a mounted volume; before this, thumbnails and models went under `$HOME` (`/tmp` in the image) and were lost whenever the container was recreated |
 | `CLEANPLEX_PORT` | `7979` | Web UI port |
 | `CLEANPLEX_HOST` | `0.0.0.0` | Bind address. The API has no login, so use `127.0.0.1` behind a reverse proxy if the network is not trusted |
 | `CLEANPLEX_LOG_FILE` | none | Write the log to this file, rotated at 10 MB with 4 backups, instead of stdout. The macOS install script sets it to `~/.cleanplex/cleanplex.log` |

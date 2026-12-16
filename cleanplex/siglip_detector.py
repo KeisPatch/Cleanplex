@@ -30,6 +30,7 @@ import numpy as np
 
 from . import ort_runtime
 from .logger import get_logger
+from .paths import DATA_DIR
 
 logger = get_logger(__name__)
 
@@ -44,7 +45,7 @@ _MODEL_FILES = {
     "onnx/text_model.onnx": "text_model.onnx",
     "tokenizer.json": "tokenizer.json",
 }
-SIGLIP_DIR: Path = Path.home() / ".cleanplex" / "models" / "siglip"
+SIGLIP_DIR: Path = DATA_DIR / "models" / "siglip"
 
 IMAGE_SIZE = 224  # also the smallest frame worth extracting while SigLIP is on
 TEXT_LENGTH = 64  # SigLIP was trained on text padded to exactly 64 tokens

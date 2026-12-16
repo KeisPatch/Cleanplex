@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
 from ...logger import get_logger
+from ...paths import DATA_DIR
 import cleanplex.plex_client as plex_mod
 from ... import nudity_gate
 from ... import database as db
@@ -59,8 +60,8 @@ _PLEX_IMAGE_CACHE_TTL = 3600.0
 _PLEX_IMAGE_CACHE_MAX = 300
 
 # Disk-based poster cache: persists across server restarts and survives process memory limits.
-# Files are stored under ~/.cleanplex/posters/ and refreshed when older than 7 days.
-_POSTERS_DIR = Path.home() / ".cleanplex" / "posters"
+# Files are stored under <data dir>/posters/ and refreshed when older than 7 days.
+_POSTERS_DIR = DATA_DIR / "posters"
 _POSTER_DISK_TTL = 7 * 24 * 3600.0  # 7 days
 
 
@@ -632,7 +633,7 @@ PREVIEW_PAD_MS = 5000
 PREVIEW_MAX_MS = 10 * 60 * 1000
 # Rendered clips are cached so replays, seeks and Safari's range requests are
 # served from disk. Bounded by count; the oldest clips are deleted first.
-PREVIEWS_DIR: Path = Path.home() / ".cleanplex" / "previews"
+PREVIEWS_DIR: Path = DATA_DIR / "previews"
 PREVIEW_CACHE_FILES = 50
 # One render per clip at a time: Safari opens several requests for one <video>.
 # Entries are removed once nobody is waiting, so the dict does not grow.

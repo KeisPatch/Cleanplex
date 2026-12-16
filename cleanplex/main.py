@@ -6,12 +6,12 @@ import asyncio
 import logging
 import os
 import threading
-from pathlib import Path
 
 import uvicorn
 
 from . import ort_runtime
 from .logger import setup_logging, get_logger
+from .paths import DATA_DIR
 from . import database as db
 from .config import Config
 import cleanplex.plex_client as plex_mod
@@ -32,7 +32,6 @@ from . import stream_proxy
 from .bg_jobs import recover_stale_jobs
 from . import subtitle_scanner, word_align
 
-DATA_DIR = Path(os.environ.get("CLEANPLEX_DATA", Path.home() / ".cleanplex"))
 logger = get_logger(__name__)
 
 # Seconds uvicorn waits for open connections before dropping them. The SSE stream

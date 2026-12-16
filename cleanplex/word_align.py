@@ -29,12 +29,13 @@ from . import database as db
 from . import events, plex_summary
 from .frame_extractor import _FFMPEG_BIN, _FFPROBE_BIN
 from .logger import get_logger
+from .paths import DATA_DIR
 
 logger = get_logger(__name__)
 
 # Under the data dir, not the home dir: in the container HOME is /tmp, and a model there would be
 # downloaded again (about 0.5 GB for small.en) every time the container is recreated.
-WHISPER_DIR: Path = Path(os.environ.get("CLEANPLEX_DATA", Path.home() / ".cleanplex")) / "models" / "whisper"
+WHISPER_DIR: Path = DATA_DIR / "models" / "whisper"
 
 # Silence added each side of a word. Whisper's word times (cross-attention alignment) are good to
 # roughly a tenth of a second; this keeps the first and last consonant inside the mute without

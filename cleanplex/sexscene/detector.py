@@ -45,9 +45,8 @@ def _bins() -> tuple[str, str]:
 
 
 def thumbnails_dir() -> Path:
-    # In the data dir rather than scanner.THUMBNAILS_DIR (under $HOME, which the Docker image sets to
-    # /tmp): review thumbnails must survive a container being recreated. The orphan sweep never sees
-    # them; replace_sexscene_segments hands back the files it stops using and run_title deletes them.
+    # Apart from scanner.THUMBNAILS_DIR: the orphan sweep never sees these; replace_sexscene_segments
+    # hands back the files it stops using and run_title deletes them.
     return settings.data_dir() / "sexscene" / "thumbs"
 
 

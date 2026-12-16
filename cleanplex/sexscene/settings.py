@@ -35,8 +35,9 @@ def enabled() -> bool:
 
 
 def data_dir() -> Path:
-    """Same rule as main.DATA_DIR: CLEANPLEX_DATA, else ~/.cleanplex (on onyx: /hayaa)."""
-    return Path(os.environ.get("CLEANPLEX_DATA", Path.home() / ".cleanplex"))
+    """paths.data_dir(), read per call (on onyx: /hayaa)."""
+    from .. import paths
+    return paths.data_dir()
 
 
 def _merge(base: dict, override: dict) -> dict:

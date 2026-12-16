@@ -18,10 +18,11 @@ from . import database as db
 from . import frame_extractor
 from .config import Config
 from .logger import get_logger
+from .paths import DATA_DIR
 
 logger = get_logger(__name__)
 
-HOVER_DIR: Path = Path.home() / ".cleanplex" / "hover"
+HOVER_DIR: Path = DATA_DIR / "hover"
 # How often to check whether the window has opened or the scanner has gone idle.
 CHECK_INTERVAL_S = 60
 # Segments fetched per query; the window is re-checked between batches.

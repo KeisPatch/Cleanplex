@@ -15,12 +15,13 @@ from pathlib import Path
 from . import database as db
 from . import hover_previews
 from .logger import get_logger
+from .paths import DATA_DIR
 
 logger = get_logger(__name__)
 
 # Frames of segments marked false positives or relabelled, copied when the verdict is recorded;
 # the feedback rows own them (they outlive the segment on purpose), so the sweep keeps referenced ones.
-FEEDBACK_DIR: Path = Path.home() / ".cleanplex" / "feedback"
+FEEDBACK_DIR: Path = DATA_DIR / "feedback"
 # A scan writes a thumbnail before it inserts the segment row, so a file younger than this may
 # belong to a row about to be written and is never swept.
 POSTER_MAX_AGE_S = 30 * 24 * 3600
