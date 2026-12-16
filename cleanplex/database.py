@@ -491,6 +491,8 @@ DEFAULT_SETTINGS = {
     # Set when the front door is installed (every client reaches Plex through the proxy).
     # The backstop only acts then: before the cutover every stream bypasses the proxy.
     "enforcement_enabled": "0",
+    # Products that filter for themselves and get the plain stream with a valid pass (calyx).
+    "enforcement_exempt_products": "",
     "hover_window_start": "00:00",
     "hover_window_end": "07:00",
     "log_level": "INFO",
@@ -2564,7 +2566,7 @@ async def get_active_segments_for_rating_key(rating_key: str) -> list[dict]:
     async with get_connection() as conn:
         rows = await conn.execute_fetchall(
             "SELECT s.id, s.plex_guid, j.title, s.start_ms, s.end_ms, s.category, s.severity, s.action, "
-            "s.precision FROM segments s JOIN scan_jobs j ON j.plex_guid = s.plex_guid "
+            "s.precision, s.labels FROM segments s JOIN scan_jobs j ON j.plex_guid = s.plex_guid "
             f"WHERE j.rating_key = ? AND {_ACTIVE_S} ORDER BY s.start_ms",
             (rating_key,),
         )

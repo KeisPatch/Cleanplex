@@ -118,6 +118,11 @@ async def process(
     # use the original timeline against an edited one and land in the wrong place (#184).
     if session.client_identifier and await db.is_proxied(session.client_identifier, session.rating_key):
         return
+    # A player that mutes and skips on its own (calyx) would otherwise be seeked twice.
+    from .stream_proxy import is_exempt_client
+
+    if is_exempt_client(session.client_identifier):
+        return
     if not session.is_controllable:
         logger.info("Session %s (%s) is not controllable – skipping", session.session_key, session.full_title)
         return

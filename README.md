@@ -501,6 +501,7 @@ Settings → **Stream Filtering**:
 | Setting | Default | Notes |
 |---|---|---|
 | Mute segments in filtered streams | Silence the audio | What an edited stream does with profanity (`enforcement_mute_mode`): `mute` silences the audio of each muted line and keeps the picture playing (only the audio of the few seconds around the line is re-encoded), `cut` removes it like a skip, `leave` plays it. Skips (nudity) are always cut |
+| Players that filter for themselves | (blank) | `enforcement_exempt_products` (set with `POST /api/enforcement {"exempt_products": "calyx"}`): X-Plex-Product names whose streams the front door leaves alone, because the player mutes and skips on its own from `GET /api/playback/{ratingKey}/filters`. A stream is only left alone with a valid pass (`X-Hayaa-Pass`) issued with those filters for that client and viewer, so naming the product in another app does nothing. `GET /api/playback/{ratingKey}/subtitles?stream_index=N` gives such a player the text of a subtitle track inside the file as WebVTT |
 | Stop streams that bypassed the front door | On | Acts only once the front door is installed (`enforcement_enabled`, set by the installer) |
 | Plex Relay | — | **Recommended off**: relayed streams never reach the front door. Remote viewers then need Plex's direct remote access (Settings → Remote Access, "mapped"); behind CGNAT without a port forward they lose remote access |
 | Plex DLNA | — | Recommended off: DLNA serves files on its own port |

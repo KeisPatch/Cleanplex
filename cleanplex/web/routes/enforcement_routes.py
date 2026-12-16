@@ -18,6 +18,8 @@ class EnforcementUpdate(BaseModel):
     enabled: bool | None = None
     mute_mode: str | None = Field(default=None, pattern="^(mute|cut|leave)$")
     backstop: bool | None = None
+    # Comma-separated X-Plex-Product names that filter for themselves (calyx); "" for none.
+    exempt_products: str | None = Field(default=None, max_length=200)
 
 
 class PlexSettingsUpdate(BaseModel):
@@ -40,6 +42,7 @@ async def get_enforcement():
         "enabled": await db.get_setting("enforcement_enabled", "0") == "1",
         "mute_mode": await db.get_setting("enforcement_mute_mode", "mute"),
         "backstop": await db.get_setting("enforcement_backstop", "1") == "1",
+        "exempt_products": await db.get_setting("enforcement_exempt_products", ""),
         "proxied_last_day": await db.count_recent_proxy_sessions(24),
         "plex": plex,
         # Shown as advice in the UI; relayed streams never reach the front door.
@@ -56,6 +59,8 @@ async def update_enforcement(body: EnforcementUpdate):
         await db.set_setting("enforcement_mute_mode", body.mute_mode)
     if body.backstop is not None:
         await db.set_setting("enforcement_backstop", "1" if body.backstop else "0")
+    if body.exempt_products is not None:
+        await db.set_setting("enforcement_exempt_products", body.exempt_products.strip())
     events.publish("settings_changed")
     return await get_enforcement()
 

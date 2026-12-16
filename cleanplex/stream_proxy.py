@@ -18,9 +18,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import bisect
+import hashlib
+import hmac
 import ipaddress
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import time
@@ -584,6 +587,123 @@ async def record_mutes_played(session: "_Session", index: int) -> int:
     return recorded
 
 
+# ── Players that filter for themselves (calyx) ─────────────────────────────
+# A player that applies the viewer's filters on the device (calyx mutes and skips from
+# /api/playback/filters) must get the plain stream, or the edit would happen twice. A product
+# name alone is easy to fake, so the exemption also needs a pass: an HMAC over the client
+# identifier, the viewer and an expiry, issued by /api/playback/filters to the backend that
+# asked for that viewer's filters, and sent by the player as X-Hayaa-Pass.
+PASS_PARAM = "X-Hayaa-Pass"
+PASS_TTL_S = 12 * 3600
+EXEMPT_TTL_S = 6 * 3600  # how long the backstop and live skipping leave an exempt client alone
+_exempt_clients: dict[str, float] = {}  # client identifier -> monotonic expiry
+
+
+async def exempt_product(product: str) -> bool:
+    """Whether *product* is in the enforcement_exempt_products setting (comma-separated, blank = none)."""
+    from . import database as db
+
+    if not product:
+        return False
+    listed = await db.get_setting("enforcement_exempt_products", "")
+    return product.strip().lower() in {p.strip().lower() for p in listed.split(",") if p.strip()}
+
+
+async def exempt_products_configured() -> bool:
+    from . import database as db
+
+    return bool((await db.get_setting("enforcement_exempt_products", "")).strip())
+
+
+async def _pass_secret() -> bytes:
+    from . import database as db
+
+    secret = await db.get_setting("enforcement_exempt_secret", "")
+    if not secret:
+        secret = secrets.token_hex(32)
+        await db.set_setting("enforcement_exempt_secret", secret)
+    return secret.encode()
+
+
+def _sign(secret: bytes, client_id: str, username: str, expires: int) -> str:
+    msg = f"{client_id}|{username.lower()}|{expires}".encode()
+    return hmac.new(secret, msg, hashlib.sha256).hexdigest()
+
+
+async def issue_pass(client_id: str, username: str, ttl_s: int = PASS_TTL_S) -> str:
+    """A pass letting *client_id*, playing as *username*, through unedited until it expires."""
+    expires = int(time.time()) + ttl_s
+    return f"{expires}.{_sign(await _pass_secret(), client_id, username, expires)}"
+
+
+async def valid_pass(token: str, client_id: str, username: str) -> bool:
+    """True when *token* is an unexpired pass issued for this client identifier and viewer."""
+    expires, _, sig = token.partition(".")
+    if not expires.isdigit() or int(expires) < time.time():
+        return False
+    return hmac.compare_digest(sig, _sign(await _pass_secret(), client_id, username, int(expires)))
+
+
+def note_exempt(client_id: str) -> None:
+    _exempt_clients[client_id] = time.monotonic() + EXEMPT_TTL_S
+
+
+def is_exempt_client(client_id: str) -> bool:
+    """Whether the proxy recently let this client through as a player that filters itself."""
+    expires = _exempt_clients.get(client_id)
+    return bool(client_id and expires and expires > time.monotonic())
+
+
+async def viewer_filters(rating_key: str, username: str, media_index: int | None = None,
+                         pre_ms: int = 3000, post_ms: int = 3000, pad_ms: int | None = None) -> dict:
+    """What the proxy would cut and mute for *username* on this title, for a player that filters itself.
+
+    The same rule and buffers as eligible_ranges / eligible_mutes: skips widened by *pre_ms*/*post_ms*,
+    imported mutes padded, nearby mutes joined. Mutes come back in every mute mode except "cut" (where
+    they are skips): "leave" is about the proxy's edited streams, not a player that mutes on its own.
+    *words* are the muted words themselves, for a player that masks them in subtitles.
+    """
+    from . import database as db
+    from .filter_engine import _is_filtered, _resolve_action
+
+    pad = MUTE_PAD_MS if pad_ms is None else pad_ms
+    version_id = await db_media_version_lookup(rating_key, media_index) if media_index is not None else None
+    if not await db_filter_enabled(username):
+        return {"enabled": False, "version_id": version_id or 0, "skips": [], "mutes": [], "words": []}
+    if version_id:
+        segments = await db.get_segments_for_version(version_id)
+    else:
+        segments = await db.get_active_segments_for_rating_key(rating_key)
+    prefs = await db.get_user_category_prefs(username)
+    cut_mutes = (await db.get_setting("enforcement_mute_mode", "mute")) == "cut"
+    skips: list[dict] = []
+    mutes: list[dict] = []
+    words: set[str] = set()
+    for seg in segments:
+        if not _is_filtered(seg, prefs):
+            continue
+        action = _resolve_action(seg, prefs)
+        category = seg.get("category") or "other"
+        if action == "skip" or (action == "mute" and cut_mutes):
+            skips.append({"start_ms": max(0, seg["start_ms"] - pre_ms), "end_ms": seg["end_ms"] + post_ms,
+                          "category": category})
+        elif action == "mute":
+            # Words placed by word_align or by hand are already padded to the word (eligible_mutes).
+            p = 0 if seg.get("precision") in ("word", "manual") else pad
+            mutes.append({"start_ms": max(0, seg["start_ms"] - p), "end_ms": seg["end_ms"] + p,
+                          "category": category})
+            if category == "language":
+                words.update(w.strip().lower() for w in (seg.get("labels") or "").split(",") if w.strip())
+    joined: list[dict] = []
+    for m in sorted(mutes, key=lambda m: m["start_ms"]):
+        if joined and m["start_ms"] - joined[-1]["end_ms"] <= MUTE_JOIN_GAP_MS:
+            joined[-1]["end_ms"] = max(joined[-1]["end_ms"], m["end_ms"])
+        else:
+            joined.append(dict(m))
+    return {"enabled": True, "version_id": version_id or 0,
+            "skips": sorted(skips, key=lambda r: r["start_ms"]), "mutes": joined, "words": sorted(words)}
+
+
 # Products live skipping can never reach: a browser exposes no control port and the server
 # answers its player commands with 404 (verified on Plex Web 4.162, 2026-11-05). Waiting to
 # learn that from a failed skip would let the first viewing play the segment.
@@ -598,8 +718,15 @@ async def decide(
     token: str,
     product: str = "",
     version_id: int | None = None,
+    pass_token: str = "",
 ) -> Decision:
     """Apply the policy's conditions in order and return the outcome with the reason."""
+    if pass_token and await exempt_product(product):
+        username = await policy.resolve_user(token) if policy.resolve_user and token else None
+        if username and client_id and await valid_pass(pass_token, client_id, username):
+            note_exempt(client_id)
+            return Decision(False, f"{product} filters this stream itself", username=username,
+                            version_id=version_id or 0)
     if (
         product not in NEVER_CONTROLLABLE_PRODUCTS
         and policy.client_controllable
@@ -947,7 +1074,8 @@ def create_proxy_app(
         plex_token = params.get("X-Plex-Token") or request.headers.get("x-plex-token", "")
         product = params.get("X-Plex-Product") or request.headers.get("x-plex-product", "")
         decision = await decide(
-            policy, rating_key, client_id, _remote_ip(request), plex_token, product, version_id=version_id
+            policy, rating_key, client_id, _remote_ip(request), plex_token, product, version_id=version_id,
+            pass_token=params.get(PASS_PARAM) or request.headers.get(PASS_PARAM.lower(), ""),
         )
         logger.info("Stream decision for session %s (rating key %s, version %s, client %s): %s: %s",
                     session_id, rating_key, version_id, client_id or "?",
@@ -1005,7 +1133,8 @@ def create_proxy_app(
             client_id = params.get("X-Plex-Client-Identifier") or request.headers.get("x-plex-client-identifier", "")
             product = params.get("X-Plex-Product") or request.headers.get("x-plex-product", "")
             decision = await decide(
-                policy, rating_key, client_id, _remote_ip(request), plex_token, product, version_id=version_id
+                policy, rating_key, client_id, _remote_ip(request), plex_token, product, version_id=version_id,
+                pass_token=params.get(PASS_PARAM) or request.headers.get(PASS_PARAM.lower(), ""),
             )
             state["part_decisions"][key] = (time.monotonic() + _PART_DECISION_TTL_S, decision)
             if not decision.inject:

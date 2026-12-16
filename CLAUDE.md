@@ -67,6 +67,7 @@ Every change, whatever its size, follows these rules; the only exceptions are th
 | `bg_jobs.py` | Background job records: stale-job recovery and status — no domain logic |
 | `events.py` | In-process event bus streamed to browsers by `GET /api/events` (SSE). Publish where a change happens; events name what changed, not the new state |
 | `web/routes/` | HTTP surface only — call domain modules, never raw DB |
+| `web/routes/playback_routes.py` | Players that filter for themselves (calyx): `GET /api/playback/{rk}/filters` returns what the proxy would cut and mute for a viewer (`stream_proxy.viewer_filters`, the same rule and buffers) plus a pass (`issue_pass`, HMAC over client id, viewer and expiry with the `enforcement_exempt_secret` setting, never returned by `/api/settings`). With the pass and a product in `enforcement_exempt_products`, `decide` leaves the stream alone and the backstop and live skipping stand down for that client (`is_exempt_client`). `GET /api/playback/{rk}/subtitles` extracts a text subtitle track as WebVTT (`subtitle_scanner.extract_track_as_webvtt`, cached in the data dir) |
 
 ---
 
