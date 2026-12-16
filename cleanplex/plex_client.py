@@ -794,6 +794,12 @@ class PlexClient:
         return any(getattr(f, "name", None) == "summary" and getattr(f, "locked", False)
                    for f in (getattr(item, "fields", None) or []))
 
+    async def get_synopsis(self, rating_key: str) -> str:
+        """Return an item's description (Plex's copy of the TMDB overview), without any Cleanplex block."""
+        srv = await asyncio.to_thread(self._get_server)
+        item = await asyncio.to_thread(srv.fetchItem, int(rating_key))
+        return self._strip_cleanplex_block(getattr(item, "summary", "") or "")
+
     async def remove_cleanplex_block(self, rating_key: str) -> dict | None:
         """Take the Cleanplex block out of one item's Plex summary and unlock the summary field.
 

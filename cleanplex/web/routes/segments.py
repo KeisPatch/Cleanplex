@@ -477,6 +477,8 @@ async def get_segments_batch(data: dict):
             "false_positive": bool(seg.get("false_positive")),
             "auto_rejected": seg.get("false_positive") == db.FP_VERIFIER,
             "community_rejected": seg.get("false_positive") == db.FP_COMMUNITY,
+            # Sex-scene detector output waiting on the Scene review page; inactive until approved.
+            "pending_review": seg.get("false_positive") == db.FP_PENDING,
         })
     return Response(
         content=json.dumps({"segments": result}),
@@ -545,6 +547,8 @@ async def get_segments_for_title(plex_guid: str, version_id: int | None = None):
             "false_positive": bool(seg.get("false_positive")),
             "auto_rejected": seg.get("false_positive") == db.FP_VERIFIER,
             "community_rejected": seg.get("false_positive") == db.FP_COMMUNITY,
+            # Sex-scene detector output waiting on the Scene review page; inactive until approved.
+            "pending_review": seg.get("false_positive") == db.FP_PENDING,
         })
     return Response(
         content=json.dumps({"segments": result}),

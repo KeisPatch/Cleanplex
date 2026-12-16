@@ -67,19 +67,19 @@ async def delete_segment(segment_id: int) -> bool:
     return deleted
 
 
-async def delete_segments_for_guid(plex_guid: str) -> int:
-    """Delete all of a title's segments and their files; return the row count."""
-    refs = await db.get_segment_file_refs_for_guid(plex_guid)
-    deleted = await db.delete_segments_for_guid(plex_guid)
+async def delete_segments_for_guid(plex_guid: str, keep_sources: tuple[str, ...] = ()) -> int:
+    """Delete a title's segments (except those from keep_sources) and their files; return the row count."""
+    refs = await db.get_segment_file_refs_for_guid(plex_guid, keep_sources)
+    deleted = await db.delete_segments_for_guid(plex_guid, keep_sources)
     if refs:
         await remove_files(refs)
     return deleted
 
 
-async def delete_segments_for_version(version_id: int) -> int:
-    """Delete all segments of one media version and their files; return the row count."""
-    refs = await db.get_segment_file_refs_for_version(version_id)
-    deleted = await db.delete_segments_for_version(version_id)
+async def delete_segments_for_version(version_id: int, keep_sources: tuple[str, ...] = ()) -> int:
+    """Delete one media version's segments (except those from keep_sources) and their files; return the row count."""
+    refs = await db.get_segment_file_refs_for_version(version_id, keep_sources)
+    deleted = await db.delete_segments_for_version(version_id, keep_sources)
     if refs:
         await remove_files(refs)
     return deleted

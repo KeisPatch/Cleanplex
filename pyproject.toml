@@ -25,12 +25,20 @@ dependencies = [
     "opencv-python-headless>=4.8",
     # Word timing for language hits (word_align): local Whisper on CTranslate2, GPU or CPU.
     "faster-whisper>=1.1",
+    # Sex-scene detector (sexscene/, off unless SEXSCENE_DETECTOR=1): the dialogue check.
+    "anthropic>=2.0",
 ]
 
 [project.scripts]
 cleanplex = "cleanplex.main:main"
 
 [project.optional-dependencies]
+# Sex-scene detector shot cuts. Kept out of the main list because scenedetect requires
+# opencv-python, which clashes with the headless OpenCV above (both install cv2); the Dockerfile
+# installs it without its dependencies.
+sexscene = ["scenedetect>=0.6.4"]
+# Optional audio signal for the sex-scene detector (PANNs CNN14, best on a GPU).
+sexscene-audio = ["torch>=2.2", "panns-inference>=0.1.1"]
 test = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
@@ -43,7 +51,7 @@ where = ["."]
 include = ["cleanplex*"]
 
 [tool.setuptools.package-data]
-cleanplex = ["web/static/**/*"]
+cleanplex = ["web/static/**/*", "sexscene/*.yaml"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

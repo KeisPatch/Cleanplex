@@ -356,6 +356,40 @@ Because the timings come from one audio track, these segments are tagged with th
 and only fire when it is the one playing; a dubbed track is left alone rather than muted in the
 wrong places.
 
+### Intimate scenes (prototype, off by default)
+
+NudeNet only sees exposed skin, so a clothed, implied or dark sex scene passes it. The scene
+detector (`SEXSCENE_DETECTOR=1` to turn on; it is not part of the nightly scan) looks for those. It
+cuts each title into shots and scores every shot with SigLIP prompts per severity (plus hard
+negatives such as hugging, sleeping alone, hospital beds, dancing and wrestling), SDH sound tags and
+sexual dialogue in the English subtitles, and optionally breathing and moaning in the audio (PANNs on
+the GPU, needs the image built with `--build-arg SEXSCENE_AUDIO=1`). A run of flagged shots becomes
+one `sex` segment with a severity (high explicit, medium implied or undressing, low making out in
+bed, minimal kissing), so each viewer's existing level decides what fires; an intercut shot longer
+than 3 s splits it. Sexual assault is always high and always waits for review.
+
+A scene above its severity's automatic threshold acts at once; one between the review and
+automatic thresholds waits on **Scene review** (sidebar) with four thumbnails and the signals that
+fired, and does nothing until approved. When the dialogue in a scene matters to the story (asked
+of Claude with the title's synopsis, needs `ANTHROPIC_API_KEY`; cached per scene), the scene is marked
+**blank** (black picture, sound kept); until the server can blank a stream these are skipped and
+shown as "blank pending". With the flag on, newly added titles are checked after their first scan.
+Prompts, keywords and weights live in `cleanplex/sexscene/sexscene.yaml`; a `sexscene.yaml` in the
+data folder overrides any part of it.
+
+Evaluate it against hand-marked scenes before turning it on:
+
+```bash
+python -m cleanplex.sexscene eval truth.yaml      # dry run: writes no segments
+python -m cleanplex.sexscene run plex://movie/... --dry-run
+```
+
+`truth.yaml` lists titles by `plex_guid` with their scenes (`start`, `end`, `severity`, `note`, or the
+short form `"1:02:03-1:03:40 medium bedroom"`; a title with no scenes counts as clean). The eval prints
+shot-level precision and recall per title and overall, lists false positives and negatives with
+timestamps, and saves their thumbnails and a JSON report to `<data folder>/eval/<run>/`. In Docker,
+run it as the server's user: `docker exec -u 99:100 -e HOME=/tmp hayaa python -m cleanplex.sexscene eval /hayaa/truth.yaml`.
+
 Violence, gore, drugs and frightening content have **no local detector** — NudeNet covers nudity
 only. Those categories are populated by importing skip files, where humans have already graded them.
 
@@ -586,6 +620,8 @@ Titles can be marked as **ignored** to skip them during background scans:
 | `PUID` / `PGID` | owner of Plex's folder | Docker: user and group the container runs as |
 | `CLEANPLEX_PLEX_MACHINE_ID` | from Plex | Plex's `ProcessedMachineIdentifier`, if it cannot be read from Plex's preferences |
 | `CLEANPLEX_NGINX` | `nginx` | nginx binary used to reload the front door when Plex renews its certificate |
+| `SEXSCENE_DETECTOR` | `0` | `1` turns on the intimate-scene detector for newly added titles and lets it write segments (see Intimate scenes) |
+| `ANTHROPIC_API_KEY` | none | Lets the scene detector ask Claude whether a scene's dialogue matters to the story; without it every scene is skipped, never blanked |
 
 ## Troubleshooting
 

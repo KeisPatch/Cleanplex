@@ -88,6 +88,48 @@ CREATE TABLE IF NOT EXISTS segment_feedback (
 );
 CREATE INDEX IF NOT EXISTS idx_segment_feedback_guid ON segment_feedback(plex_guid);
 
+-- Sex-scene detector (sexscene/): what fired for each segment it wrote, its review state and the
+-- thumbnails the review page shows. One row per segments.id with source='sexscene'.
+-- state: active | pending_review | approved | rejected. blank_pending: action is "blank" but the
+-- server-side blank stream does not exist yet, so playback skips it for now.
+CREATE TABLE IF NOT EXISTS sexscene_segments (
+    segment_id    INTEGER PRIMARY KEY,
+    plex_guid     TEXT    NOT NULL,
+    version_id    INTEGER DEFAULT 0,
+    label         TEXT    DEFAULT 'sex',
+    state         TEXT    DEFAULT 'active',
+    signals       TEXT    DEFAULT '{}',
+    thumbs        TEXT    DEFAULT '[]',
+    reason        TEXT    DEFAULT '',
+    blank_pending INTEGER DEFAULT 0,
+    created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_sexscene_segments_guid ON sexscene_segments(plex_guid);
+CREATE INDEX IF NOT EXISTS idx_sexscene_segments_version ON sexscene_segments(version_id);
+CREATE INDEX IF NOT EXISTS idx_sexscene_segments_state ON sexscene_segments(state);
+
+-- Cached answers of the dialogue-importance check, keyed by version, rounded bounds and lines.
+CREATE TABLE IF NOT EXISTS sexscene_dialogue (
+    key        TEXT PRIMARY KEY,
+    version_id INTEGER DEFAULT 0,
+    important  INTEGER DEFAULT 0,
+    reason     TEXT    DEFAULT '',
+    model      TEXT    DEFAULT '',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_sexscene_dialogue_version ON sexscene_dialogue(version_id);
+
+-- Last sex-scene run per version: when, how many segments, how long, and any error.
+CREATE TABLE IF NOT EXISTS sexscene_runs (
+    version_id INTEGER PRIMARY KEY,
+    plex_guid  TEXT    NOT NULL,
+    ran_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    segments   INTEGER DEFAULT 0,
+    runtime_s  REAL    DEFAULT 0,
+    error      TEXT    DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_sexscene_runs_guid ON sexscene_runs(plex_guid);
+
 CREATE TABLE IF NOT EXISTS skip_events (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     plex_guid         TEXT    NOT NULL,
@@ -1265,6 +1307,9 @@ FP_MARKED = 1
 FP_VERIFIER = 2
 # Hidden because Hayaa's community rejected the claim (#222); restorable like the others.
 FP_COMMUNITY = 3
+# Written by the sex-scene detector between its review and auto thresholds (sexual_assault always):
+# inactive like a false positive until a person approves it on the Scene review page.
+FP_PENDING = 4
 _ACTIVE = "COALESCE(false_positive, 0) = 0"
 _ACTIVE_S = "COALESCE(s.false_positive, 0) = 0"
 
@@ -1595,20 +1640,22 @@ async def get_segment_file_ref(segment_id: int) -> tuple[int, str] | None:
         return (row[0], row[1]) if row else None
 
 
-async def get_segment_file_refs_for_guid(plex_guid: str) -> list[tuple[int, str]]:
-    """Return (id, thumbnail_path) of every segment of a title, so their files can be removed with them."""
+async def get_segment_file_refs_for_guid(plex_guid: str, keep_sources: tuple[str, ...] = ()) -> list[tuple[int, str]]:
+    """Return (id, thumbnail_path) of every segment of a title (except keep_sources), so their files can be removed."""
     async with get_connection() as conn:
         rows = await conn.execute_fetchall(
-            "SELECT id, COALESCE(thumbnail_path, '') FROM segments WHERE plex_guid=?", (plex_guid,)
+            "SELECT id, COALESCE(thumbnail_path, '') FROM segments WHERE plex_guid=?" + _not_sources(keep_sources),
+            (plex_guid, *keep_sources),
         )
         return [(r[0], r[1]) for r in rows]
 
 
-async def get_segment_file_refs_for_version(version_id: int) -> list[tuple[int, str]]:
-    """Return (id, thumbnail_path) of every segment of one version, so their files can be removed."""
+async def get_segment_file_refs_for_version(version_id: int, keep_sources: tuple[str, ...] = ()) -> list[tuple[int, str]]:
+    """Return (id, thumbnail_path) of every segment of one version (except keep_sources), so their files can be removed."""
     async with get_connection() as conn:
         rows = await conn.execute_fetchall(
-            "SELECT id, COALESCE(thumbnail_path, '') FROM segments WHERE version_id=?", (version_id,)
+            "SELECT id, COALESCE(thumbnail_path, '') FROM segments WHERE version_id=?" + _not_sources(keep_sources),
+            (version_id, *keep_sources),
         )
         return [(r[0], r[1]) for r in rows]
 
@@ -1923,7 +1970,7 @@ async def purge_removed_titles(older_than_days: int) -> list[tuple[int, str]]:
                 f"UPDATE removed_segments SET thumbnail_path='', hover_status='' WHERE version_id IN ({_in(vchunk)})",
                 vchunk,
             )
-            for table in ("hayaa_claims", "hayaa_titles"):
+            for table in ("hayaa_claims", "hayaa_titles", "sexscene_segments", "sexscene_dialogue", "sexscene_runs"):
                 await conn.execute(
                     f"DELETE FROM {table} WHERE version_id IN ({_in(vchunk)}) "
                     f"AND NOT EXISTS (SELECT 1 FROM title_versions v WHERE v.id = {table}.version_id)",
@@ -1947,7 +1994,7 @@ async def purge_removed_titles(older_than_days: int) -> list[tuple[int, str]]:
             await conn.execute(
                 f"DELETE FROM plex_title_cache WHERE plex_guid IN ({_in(chunk)})", chunk
             )
-            for table in ("hayaa_claims", "hayaa_titles"):
+            for table in ("hayaa_claims", "hayaa_titles", "sexscene_segments", "sexscene_runs"):
                 await conn.execute(
                     f"DELETE FROM {table} WHERE plex_guid IN ({_in(chunk)})",
                     chunk,
@@ -1998,18 +2045,26 @@ async def delete_segments_by_ids(segment_ids: list[int]) -> int:
     return total
 
 
-async def delete_segments_for_guid(plex_guid: str) -> int:
-    """Delete all stored segments for a title and return deleted row count."""
+def _not_sources(keep_sources: tuple[str, ...]) -> str:
+    return f" AND COALESCE(source, '') NOT IN ({','.join('?' * len(keep_sources))})" if keep_sources else ""
+
+
+async def delete_segments_for_guid(plex_guid: str, keep_sources: tuple[str, ...] = ()) -> int:
+    """Delete a title's stored segments (except those from keep_sources) and return deleted row count."""
     async with get_connection() as conn:
-        cursor = await conn.execute("DELETE FROM segments WHERE plex_guid=?", (plex_guid,))
+        cursor = await conn.execute(
+            "DELETE FROM segments WHERE plex_guid=?" + _not_sources(keep_sources), (plex_guid, *keep_sources)
+        )
         await conn.commit()
         return cursor.rowcount
 
 
-async def delete_segments_for_version(version_id: int) -> int:
-    """Delete all stored segments for one media version and return deleted row count."""
+async def delete_segments_for_version(version_id: int, keep_sources: tuple[str, ...] = ()) -> int:
+    """Delete one media version's stored segments (except those from keep_sources) and return deleted row count."""
     async with get_connection() as conn:
-        cursor = await conn.execute("DELETE FROM segments WHERE version_id=?", (version_id,))
+        cursor = await conn.execute(
+            "DELETE FROM segments WHERE version_id=?" + _not_sources(keep_sources), (version_id, *keep_sources)
+        )
         await conn.commit()
         return cursor.rowcount
 
@@ -2564,7 +2619,7 @@ async def get_active_segments_for_rating_key(rating_key: str) -> list[dict]:
     async with get_connection() as conn:
         rows = await conn.execute_fetchall(
             "SELECT s.id, s.plex_guid, j.title, s.start_ms, s.end_ms, s.category, s.severity, s.action, "
-            "s.precision FROM segments s JOIN scan_jobs j ON j.plex_guid = s.plex_guid "
+            "s.precision, s.source FROM segments s JOIN scan_jobs j ON j.plex_guid = s.plex_guid "
             f"WHERE j.rating_key = ? AND {_ACTIVE_S} ORDER BY s.start_ms",
             (rating_key,),
         )
@@ -5178,3 +5233,218 @@ async def get_community_false_positives(limit: int = 200) -> list[dict]:
             (limit,),
         )
     return [dict(r) for r in rows]
+
+
+# ── Sex-scene detector (sexscene/) ───────────────────────────────────────────
+SEXSCENE_SOURCE = "sexscene"
+# Review states kept across re-runs: a person decided these.
+_SEXSCENE_DECIDED = ("approved", "rejected")
+
+
+async def replace_sexscene_segments(
+    plex_guid: str,
+    title: str,
+    segments: list[dict],
+    version_id: int | None = None,
+) -> tuple[list[int], list[str]]:
+    """Replace a version's sex-scene segments; return (new segment ids, thumbnail files now unused).
+
+    Each dict: start_ms, end_ms, confidence, severity, action, labels, label, state, signals,
+    thumbs, reason, blank_pending, thumbnail_path, thumbnail_ms. Rows a person decided (approved,
+    rejected, marked false positive, relabeled) are kept, and a new segment overlapping one of them
+    is not inserted, so the verdict stands. A pending_review segment is stored with false_positive
+    FP_PENDING (inactive everywhere until approved); one overlapping an earlier false-positive verdict
+    starts out marked, like scanner output. One transaction.
+    """
+    async with get_connection() as conn:
+        vid = version_id
+        if vid is None:
+            vrow = await (await conn.execute(
+                "SELECT id FROM title_versions WHERE plex_guid=? ORDER BY id LIMIT 1", (plex_guid,)
+            )).fetchone()
+            vid = int(vrow["id"]) if vrow else 0
+        kept_sql = (
+            "s.plex_guid=? AND s.version_id=? AND s.source=? AND ("
+            "COALESCE(s.false_positive, 0) = ? OR m.state IN (?, ?) OR s.id IN "
+            "(SELECT segment_id FROM segment_feedback WHERE segment_id IS NOT NULL))"
+        )
+        args = (plex_guid, vid, SEXSCENE_SOURCE, FP_MARKED, *_SEXSCENE_DECIDED)
+        kept = await conn.execute_fetchall(
+            f"SELECT s.id, s.start_ms, s.end_ms FROM segments s "
+            f"LEFT JOIN sexscene_segments m ON m.segment_id = s.id WHERE {kept_sql}",
+            args,
+        )
+        kept_ids = {r["id"] for r in kept}
+        old = await conn.execute_fetchall(
+            "SELECT s.id, COALESCE(s.thumbnail_path, '') AS t, COALESCE(m.thumbs, '[]') AS thumbs "
+            "FROM segments s LEFT JOIN sexscene_segments m ON m.segment_id = s.id "
+            "WHERE s.plex_guid=? AND s.version_id=? AND s.source=?",
+            (plex_guid, vid, SEXSCENE_SOURCE),
+        )
+        dropped = [r for r in old if r["id"] not in kept_ids]
+        unused: list[str] = []
+        for r in dropped:
+            unused += [p for p in [r["t"], *_json_list(r["thumbs"])] if p]
+        for i in range(0, len(dropped), 500):
+            ids = [r["id"] for r in dropped[i:i + 500]]
+            marks = ",".join("?" * len(ids))
+            await conn.execute(f"DELETE FROM segments WHERE id IN ({marks})", ids)
+            await conn.execute(f"DELETE FROM sexscene_segments WHERE segment_id IN ({marks})", ids)
+        new_ids: list[int] = []
+        # O(new x kept): a title has a handful of sex-scene segments.
+        for seg in segments:
+            if any(seg["start_ms"] < k["end_ms"] and k["start_ms"] < seg["end_ms"] for k in kept):
+                unused += [p for p in [seg.get("thumbnail_path") or "", *seg.get("thumbs", [])] if p]
+                continue
+            pending = seg.get("state") == "pending_review"
+            cursor = await conn.execute(
+                "INSERT INTO segments(plex_guid, version_id, title, start_ms, end_ms, confidence, thumbnail_path, "
+                "thumbnail_ms, labels, category, severity, action, channel, source, detector, false_positive) "
+                "VALUES(?,?,?,?,?,?,?,?,?,'sex',?,?,'both',?,?,?)",
+                (plex_guid, vid, title, seg["start_ms"], seg["end_ms"], seg.get("confidence", 0.0),
+                 seg.get("thumbnail_path"), seg.get("thumbnail_ms"), seg.get("labels", ""),
+                 seg.get("severity", "high"), seg.get("action", "skip"), SEXSCENE_SOURCE,
+                 seg.get("detector", "sexscene-v1"), FP_PENDING if pending else 0),
+            )
+            sid = cursor.lastrowid
+            await conn.execute(
+                "UPDATE segments SET false_positive=? WHERE id=? AND EXISTS ("
+                "SELECT 1 FROM segment_feedback f WHERE f.plex_guid=? AND f.verdict='false_positive' "
+                "AND f.source=? AND (COALESCE(f.version_id, 0) = ? OR COALESCE(f.version_id, 0) = 0) "
+                "AND f.start_ms < ? AND f.end_ms > ?)",
+                (FP_MARKED, sid, plex_guid, SEXSCENE_SOURCE, vid, seg["end_ms"], seg["start_ms"]),
+            )
+            await conn.execute(
+                "INSERT OR REPLACE INTO sexscene_segments(segment_id, plex_guid, version_id, label, state, "
+                "signals, thumbs, reason, blank_pending) VALUES(?,?,?,?,?,?,?,?,?)",
+                (sid, plex_guid, vid, seg.get("label", "sex"), seg.get("state", "active"),
+                 json.dumps(seg.get("signals", {})), json.dumps(seg.get("thumbs", [])),
+                 seg.get("reason", ""), int(bool(seg.get("blank_pending")))),
+            )
+            new_ids.append(sid)
+        await conn.commit()
+        return new_ids, unused
+
+
+def _sexscene_row(r) -> dict:
+    d = dict(r)
+    d["signals"] = json.loads(d.get("signals") or "{}")
+    d["thumbs"] = _json_list(d.get("thumbs") or "[]")
+    d["blank_pending"] = bool(d.get("blank_pending"))
+    return d
+
+
+async def get_sexscene_review(state: str = "pending_review", limit: int = 100, offset: int = 0) -> list[dict]:
+    """Sex-scene segments in a review state, oldest first, joined with their segment and title.
+
+    Returns segment fields (id, plex_guid, title, start_ms, end_ms, confidence, severity, action,
+    false_positive) plus label, state, signals (dict), thumbs (list of paths), reason, blank_pending.
+    """
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(
+            "SELECT s.id, s.plex_guid, s.version_id, COALESCE(j.title, s.title) AS title, s.start_ms, s.end_ms, "
+            "s.confidence, s.severity, s.action, s.false_positive, m.label, m.state, m.signals, m.thumbs, "
+            "m.reason, m.blank_pending, m.created_at "
+            "FROM sexscene_segments m JOIN segments s ON s.id = m.segment_id "
+            "LEFT JOIN scan_jobs j ON j.plex_guid = s.plex_guid "
+            "WHERE m.state=? ORDER BY m.created_at, s.start_ms LIMIT ? OFFSET ?",
+            (state, limit, offset),
+        )
+        return [_sexscene_row(r) for r in rows]
+
+
+async def count_sexscene_review(state: str = "pending_review") -> int:
+    """Number of sex-scene segments in a review state."""
+    async with get_connection() as conn:
+        row = await (await conn.execute(
+            "SELECT COUNT(*) AS n FROM sexscene_segments m JOIN segments s ON s.id = m.segment_id WHERE m.state=?",
+            (state,),
+        )).fetchone()
+        return int(row["n"])
+
+
+async def get_sexscene_meta(segment_ids: list[int]) -> dict[int, dict]:
+    """{segment_id: meta} for the given segments (label, state, signals, thumbs, reason, blank_pending)."""
+    if not segment_ids:
+        return {}
+    out: dict[int, dict] = {}
+    async with get_connection() as conn:
+        for i in range(0, len(segment_ids), 500):
+            chunk = segment_ids[i:i + 500]
+            rows = await conn.execute_fetchall(
+                f"SELECT * FROM sexscene_segments WHERE segment_id IN ({','.join('?' * len(chunk))})", chunk
+            )
+            out.update({int(r["segment_id"]): _sexscene_row(r) for r in rows})
+    return out
+
+
+async def review_sexscene_segment(segment_id: int, approve: bool) -> bool:
+    """Approve (active) or reject (false positive with a feedback row) a sex-scene segment; False if none.
+
+    Works from any state, so a decision can be reversed. Rejecting records the verdict in
+    segment_feedback, so a re-run keeps that window marked.
+    """
+    async with get_connection() as conn:
+        row = await (await conn.execute(
+            "SELECT s.id FROM segments s JOIN sexscene_segments m ON m.segment_id = s.id "
+            "WHERE s.id=? AND s.source=?",
+            (segment_id, SEXSCENE_SOURCE),
+        )).fetchone()
+        if row is None:
+            return False
+        await conn.execute(
+            "UPDATE sexscene_segments SET state=? WHERE segment_id=?",
+            ("approved" if approve else "rejected", segment_id),
+        )
+        if approve:
+            await conn.execute("UPDATE segments SET false_positive=0 WHERE id=?", (segment_id,))
+            await conn.execute(
+                "DELETE FROM segment_feedback WHERE segment_id=? AND verdict='false_positive'", (segment_id,)
+            )
+        await conn.commit()
+    if not approve:
+        await mark_segment_false_positive(segment_id)
+    return True
+
+
+async def get_sexscene_dialogue(key: str) -> dict | None:
+    """Cached dialogue verdict {important, reason, model} for a key, or None."""
+    async with get_connection() as conn:
+        row = await (await conn.execute(
+            "SELECT important, reason, model FROM sexscene_dialogue WHERE key=?", (key,)
+        )).fetchone()
+        if row is None:
+            return None
+        return {"important": bool(row["important"]), "reason": row["reason"] or "", "model": row["model"] or ""}
+
+
+async def set_sexscene_dialogue(key: str, version_id: int, important: bool, reason: str, model: str) -> None:
+    """Store a dialogue verdict (replacing any earlier one for the key)."""
+    async with get_connection() as conn:
+        await conn.execute(
+            "INSERT OR REPLACE INTO sexscene_dialogue(key, version_id, important, reason, model) VALUES(?,?,?,?,?)",
+            (key, version_id or 0, int(important), reason, model),
+        )
+        await conn.commit()
+
+
+async def record_sexscene_run(
+    version_id: int, plex_guid: str, segments: int, runtime_s: float, error: str = ""
+) -> None:
+    """Record the latest sex-scene run of a version."""
+    async with get_connection() as conn:
+        await conn.execute(
+            "INSERT INTO sexscene_runs(version_id, plex_guid, ran_at, segments, runtime_s, error) "
+            "VALUES(?,?,CURRENT_TIMESTAMP,?,?,?) ON CONFLICT(version_id) DO UPDATE SET "
+            "plex_guid=excluded.plex_guid, ran_at=excluded.ran_at, segments=excluded.segments, "
+            "runtime_s=excluded.runtime_s, error=excluded.error",
+            (version_id or 0, plex_guid, segments, round(runtime_s, 1), error[:500]),
+        )
+        await conn.commit()
+
+
+async def get_sexscene_run(version_id: int) -> dict | None:
+    """The latest sex-scene run of a version, or None."""
+    async with get_connection() as conn:
+        row = await (await conn.execute("SELECT * FROM sexscene_runs WHERE version_id=?", (version_id,))).fetchone()
+        return dict(row) if row else None

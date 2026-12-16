@@ -1,0 +1,130 @@
+# Sexual-content scene detector settings (cleanplex/sexscene).
+#
+# This file is the bundled default. To tune without a code change, copy it to
+# <data dir>/sexscene.yaml (on onyx: /hayaa/sexscene.yaml) and edit that copy; it is
+# read again at the start of every title, so a running server picks up changes.
+# Thresholds (auto / review per severity) are database settings instead: see the
+# Scene review page or PUT /api/sexscene/settings.
+
+# ── Visual: SigLIP zero-shot prompts ────────────────────────────────────────
+# Each frame is compared with every prompt below in one softmax. A group's share
+# of the probability is that frame's score for the group. Negatives never count
+# but compete for probability, so ordinary scenes pull the positives down.
+visual:
+  sample_fps: 1.0          # frames per second scored by SigLIP
+  batch_size: 16           # frames per SigLIP call (CPU by default; lower if memory is tight)
+  use_gpu: false           # use CUDAExecutionProvider when onnxruntime-gpu is installed
+  prompts:
+    high:
+      - "people having sex"
+      - "an explicit sex scene"
+      - "a naked couple having sex in bed"
+    medium:
+      - "a couple undressing each other"
+      - "a couple in bed under the sheets after sex"
+      - "foreplay between two people"
+      - "a man and a woman in bed, implied sex"
+    low:
+      - "a couple making out passionately in bed"
+      - "two people lying together intimately in bed"
+    minimal:
+      - "a couple kissing romantically"
+      - "two people kissing on the lips"
+    sexual_assault:
+      - "a person being sexually assaulted"
+      - "a man forcing himself on a struggling woman"
+    negative:
+      - "people hugging"
+      - "a person sleeping alone"
+      - "a hospital bed"
+      - "people dancing"
+      - "people wrestling"
+      - "people talking in a room"
+      - "a person in bed alone reading"
+      - "a family on a couch"
+      - "a landscape"
+      - "a city street"
+      - "a car"
+      - "a dark scene"
+      - "an action scene"
+      - "end credits scrolling text"
+      - "a film title card"
+
+# ── Subtitles: SDH sound tags and dialogue keywords ─────────────────────────
+# Matched case-insensitively. Tags are looked for inside [...] or (...) cues;
+# keywords anywhere in a line (whole words; a trailing * matches any ending).
+subtitles:
+  sound_tags:
+    - moaning
+    - moans
+    - panting
+    - pants
+    - breathing heavily
+    - heavy breathing
+    - gasping
+    - gasps
+    - bed creaking
+    - creaking
+    - sighing
+    - groaning
+    - kissing
+    - grunting
+  keywords:
+    - "make love"
+    - "making love"
+    - "sex"
+    - "fuck me"
+    - "take off your"
+    - "undress*"
+    - "come to bed"
+    - "orgasm*"
+    - "naked"
+  tag_score: 1.0           # a shot overlapping a sound-tag cue
+  keyword_score: 0.6       # a shot overlapping a keyword cue
+  reach_ms: 1000           # a cue counts for shots within this distance of it
+
+# ── Audio: audio-event classifier (PANNs CNN14 via panns-inference) ─────────
+# Optional: needs torch and panns-inference installed (Docker build arg
+# SEXSCENE_AUDIO=1). Without them, or with enabled: false, the signal is skipped
+# and its weight is shared out among the others.
+audio:
+  enabled: true
+  device: cuda             # cuda or cpu; falls back to cpu when CUDA is missing
+  window_s: 1.0
+  batch_size: 32           # 1 s windows per forward pass
+  events:                  # AudioSet class names (matched case-insensitively)
+    - Breathing
+    - Gasp
+    - Pant
+    - Sigh
+    - Groan
+    - Grunt
+    - Whimper
+    - Moan
+
+# ── Shots: PySceneDetect content detector ───────────────────────────────────
+shots:
+  decode_fps: 12           # frames per second fed to the detector (cuts land within 1/12 s)
+  width: 320               # decode width; 320 is plenty for cut detection
+  threshold: 27.0          # ContentDetector threshold (its default)
+  min_shot_ms: 600
+  hw_decode: true          # ffmpeg -hwaccel auto, falls back to software
+
+# ── Fusion ──────────────────────────────────────────────────────────────────
+fusion:
+  # Noisy-OR: score = 1 - (1 - visual*wv) * (1 - subtitles*ws) * (1 - audio*wa). Each weight is the
+  # most that signal can say on its own; a signal that did not run costs nothing.
+  weights:
+    visual: 1.0
+    subtitles: 0.35
+    audio: 0.25
+  smoothing: 0.25          # weight of each neighbouring shot in the smoothed score
+  flag_threshold: 0.35     # smoothed shot score that flags a shot
+  intercut_split_ms: 3000  # an unflagged shot longer than this between flagged ones splits the segment
+  pad_ms: 500
+  min_segment_ms: 1500
+
+# ── Dialogue preservation ───────────────────────────────────────────────────
+dialogue:
+  min_words: 6             # fewer spoken words in a segment than this: no LLM call, action skip
+  model: claude-opus-5-5   # Anthropic model; the API key comes from ANTHROPIC_API_KEY

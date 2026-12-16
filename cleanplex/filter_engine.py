@@ -103,7 +103,14 @@ def _resolve_action(segment: dict, prefs: dict[str, dict]) -> str:
     pref = prefs.get(segment.get("category") or "other") if prefs else None
     if pref and pref.get("action"):
         return pref["action"]
-    return segment.get("action") or "skip"
+    action = segment.get("action") or "skip"
+    # The sex-scene detector writes "blank" (black picture, sound kept) for scenes whose dialogue
+    # matters. Until the server-side blank stream exists the scene is skipped instead: hiding it is
+    # the point, and the Scene review page marks these "blank pending". Imported blank/blur cues are
+    # still ignored (_SUPPORTED_ACTIONS).
+    if action == "blank" and segment.get("source") == "sexscene":
+        return "skip"
+    return action
 
 
 async def process(

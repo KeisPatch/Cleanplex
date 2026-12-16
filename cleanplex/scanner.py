@@ -821,6 +821,9 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
         return
 
     vid = int(job.get("version_id") or 0) or None
+    # A version never finished before is a title new to the library: the sex-scene detector runs on
+    # these only (behind SEXSCENE_DETECTOR), not on nightly rescans of titles already here.
+    first_scan = not job.get("finished_at")
 
     # force_scan overrides the gates below — the user explicitly requested this scan. Only a
     # single title's Scan now (FORCE_NOW) also overrides the scan window (#252).
@@ -893,11 +896,13 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
         if vid is not None:
             _current_versions[vid] = plex_guid
     # Fresh scan run: clear prior segments for this version only so retries/re-scans do not duplicate
-    # and sibling versions' segments remain intact.
+    # and sibling versions' segments remain intact. The sex-scene detector's segments are its own run's,
+    # not this scan's, and may carry a person's review decision: a rescan keeps them.
+    keep = (db.SEXSCENE_SOURCE,)
     deleted = (
-        await segment_files.delete_segments_for_version(vid)
+        await segment_files.delete_segments_for_version(vid, keep)
         if vid is not None
-        else await segment_files.delete_segments_for_guid(plex_guid)
+        else await segment_files.delete_segments_for_guid(plex_guid, keep)
     )
     if deleted:
         logger.info("Cleared %d previous segment(s) for %s", deleted, title)
@@ -1206,6 +1211,9 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
         # The language step: queued, not awaited, so this worker moves on to the next video at once.
         # The scan above cleared the version's segments, subtitle ones included, so it always runs.
         subtitle_scanner.schedule_scan(plex_guid, title, file_path, vid)
+        if first_scan:
+            from .sexscene import detector as sexscene_detector
+            sexscene_detector.schedule(plex_guid, vid)  # no-op unless SEXSCENE_DETECTOR=1
         if len(all_parts) == 1:
             # Hayaa names a file by its content key, which only the file can produce: compute it
             # now so the scan can still be shared if the file is deleted before a sync (#228, #233).

@@ -18,6 +18,16 @@ COPY pyproject.toml LICENSE ./
 # Dependencies in their own layer: rebuilding after a code change does not reinstall them.
 RUN python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml','rb'))['project']['dependencies']))" > /tmp/deps.txt \
     && pip install --no-cache-dir -r /tmp/deps.txt
+# Sex-scene detector: scenedetect without its opencv-python dependency (the headless OpenCV above
+# provides cv2; installing both breaks it), plus its small pure-Python dependencies.
+RUN pip install --no-cache-dir --no-deps "scenedetect>=0.6.4" \
+    && pip install --no-cache-dir "click>=8,!=8.3.0" platformdirs tqdm
+# Optional audio signal (PANNs on torch, several GB): docker build --build-arg SEXSCENE_AUDIO=1
+ARG SEXSCENE_AUDIO=0
+RUN if [ "$SEXSCENE_AUDIO" = "1" ]; then \
+      pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cu121 \
+      && pip install --no-cache-dir "panns-inference>=0.1.1"; \
+    fi
 COPY cleanplex ./cleanplex
 COPY --from=frontend /build/cleanplex/web/static ./cleanplex/web/static
 RUN pip install --no-cache-dir --no-deps .

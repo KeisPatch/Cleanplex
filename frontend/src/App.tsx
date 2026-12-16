@@ -7,6 +7,7 @@ import Dashboard from './pages/Dashboard'
 import Browse from './pages/Browse'
 import Analytics from './pages/Analytics'
 import LanguageReview from './pages/LanguageReview'
+import SceneReview from './pages/SceneReview'
 import UsersPage from './pages/Users'
 import SettingsPage from './pages/Settings'
 import Setup from './pages/Setup'
@@ -39,6 +40,7 @@ export default function App() {
           <Route path="/markers" element={<Navigate to="/browse?view=markers" replace />} />
           <Route path="/analytics" element={<Analytics />} />
           <Route path="/language-review" element={<LanguageReview />} />
+          <Route path="/scene-review" element={<SceneReview />} />
           <Route path="/users" element={<UsersPage />} />
           <Route path="/settings" element={<SettingsPage />} />
         </Routes>
