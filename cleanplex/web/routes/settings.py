@@ -5,6 +5,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel, Field, field_validator
 
 from ...logger import get_logger
+from ... import nudity_gate
 from ... import database as db
 from ... import events
 from ... import plex_summary
@@ -38,6 +39,9 @@ class SettingsPayload(BaseModel):
     log_level: str | None = None
     excluded_library_ids: str | None = None
     scan_ratings: str | None = None
+    # Nudity gate: JSON list of excluded ratings, and the year before which PG is still scanned.
+    nudity_excluded_ratings: str | None = None
+    nudity_scan_pg_before_year: str | None = None
     scan_labels: str | None = None
     profanity_wordlist: str | None = None
     # Validated here because a bad value would otherwise only surface as a scan
@@ -146,7 +150,16 @@ async def update_settings(payload: SettingsPayload):
                 scan_workers_changed = True
                 logger.info("%s changing from %s to %s", key, current, data[key])
     
+    gate_changed = set()
+    for key in (nudity_gate.EXCLUDED_KEY, nudity_gate.PG_YEAR_KEY):
+        if key in data and data[key] != await db.get_setting(key, ""):
+            gate_changed.add(key)
+
     await db.update_settings(data)
+
+    # A new excluded-ratings list or cutoff year re-sweeps the gate (once the first sweep has run).
+    if gate_changed:
+        await nudity_gate.on_settings_changed(gate_changed)
 
     if "plex_summary_enabled" in data:
         plex_summary.set_enabled(data["plex_summary_enabled"] == "1")
@@ -189,6 +202,27 @@ async def start_plex_summary_cleanup(payload: SummaryCleanupPayload | None = Non
 async def plex_summary_cleanup_status():
     """Progress and result of the last Plex summary cleanup or check, with up to three before/after samples."""
     return plex_summary.cleanup_status()
+
+
+class NudityGatePayload(BaseModel):
+    dry_run: bool = True
+
+
+@router.post("/nudity-gate/sweep")
+async def nudity_gate_sweep(payload: NudityGatePayload | None = None):
+    """Apply the nudity gate to every title's nudity segments, or only report it (dry_run, the default).
+
+    Returns segments checked and changed, counts by state (rating, not_corroborated, parents_guide,
+    restored), titles changed and up to ten sample titles. A dry run writes nothing. A real run also
+    makes later changes to the ratings list or cutoff year re-sweep on their own.
+    """
+    return await nudity_gate.sweep((payload or NudityGatePayload()).dry_run)
+
+
+@router.post("/nudity-gate/undo")
+async def nudity_gate_undo():
+    """Put every segment the nudity gate excluded back to acting, and stop automatic re-sweeps."""
+    return await nudity_gate.undo()
 
 
 class TestConnectionPayload(BaseModel):

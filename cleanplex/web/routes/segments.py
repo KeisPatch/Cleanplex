@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from ...logger import get_logger
 import cleanplex.plex_client as plex_mod
+from ... import nudity_gate
 from ... import database as db
 from ... import events
 from ... import frame_extractor
@@ -26,6 +27,21 @@ from ...importers._common import DETECTOR_LABELS
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/api", tags=["segments"])
+
+
+def _state_fields(seg: dict) -> dict:
+    """A segment's activity state for the UI. false_positive is only a verdict (user, verifier,
+    community); a pending review and the nudity gate's exclusions are reported apart, with a reason."""
+    fp = seg.get("false_positive") or 0
+    return {
+        "false_positive": fp in (db.FP_MARKED, db.FP_VERIFIER, db.FP_COMMUNITY),
+        "auto_rejected": fp == db.FP_VERIFIER,
+        "community_rejected": fp == db.FP_COMMUNITY,
+        # Sex-scene detector output waiting on the Scene review page; inactive until approved.
+        "pending_review": fp == db.FP_PENDING,
+        # Nudity gate: "rating", "not_corroborated" or "parents_guide"; '' when not excluded.
+        "excluded_reason": nudity_gate.REASONS.get(fp, ""),
+    }
 
 # Pending debounce tasks keyed by plex_guid — cancelled and replaced on each delete.
 # This ensures bulk deletes trigger at most one Plex metadata write per title.
@@ -175,10 +191,12 @@ async def sync_library(library_id: str):
         # Refresh mutable Plex metadata for all existing titles in one transaction
         # so that manual rating changes in Plex are reflected after sync.
         existing_items = [i for i in file_items if i.plex_guid in existing_guids]
-        await db.refresh_scan_job_metadata_batch([
+        rerated = await db.refresh_scan_job_metadata_batch([
             (i.plex_guid, i.title, i.file_path, i.rating_key, i.content_rating, i.year, i.show_guid, i.show_rating_key, json.dumps(i.part_files))
             for i in existing_items
         ])
+        # A title re-rated in Plex (or given a year) may enter or leave the nudity gate.
+        await nudity_gate.evaluate_titles(rerated)
 
         # Remove DB entries for titles Plex no longer reports in this library
         # (e.g. deleted files or removed duplicates).
@@ -474,11 +492,7 @@ async def get_segments_batch(data: dict):
             "language": seg.get("language") or "",
             "source": seg.get("source") or "scanner",
             "detector": seg.get("detector") or "",
-            "false_positive": bool(seg.get("false_positive")),
-            "auto_rejected": seg.get("false_positive") == db.FP_VERIFIER,
-            "community_rejected": seg.get("false_positive") == db.FP_COMMUNITY,
-            # Sex-scene detector output waiting on the Scene review page; inactive until approved.
-            "pending_review": seg.get("false_positive") == db.FP_PENDING,
+            **_state_fields(seg),
         })
     return Response(
         content=json.dumps({"segments": result}),
@@ -544,11 +558,7 @@ async def get_segments_for_title(plex_guid: str, version_id: int | None = None):
             "language": seg.get("language") or "",
             "source": seg.get("source") or "scanner",
             "detector": seg.get("detector") or "",
-            "false_positive": bool(seg.get("false_positive")),
-            "auto_rejected": seg.get("false_positive") == db.FP_VERIFIER,
-            "community_rejected": seg.get("false_positive") == db.FP_COMMUNITY,
-            # Sex-scene detector output waiting on the Scene review page; inactive until approved.
-            "pending_review": seg.get("false_positive") == db.FP_PENDING,
+            **_state_fields(seg),
         })
     return Response(
         content=json.dumps({"segments": result}),

@@ -800,6 +800,16 @@ class PlexClient:
         item = await asyncio.to_thread(srv.fetchItem, int(rating_key))
         return self._strip_cleanplex_block(getattr(item, "summary", "") or "")
 
+    async def get_imdb_id(self, rating_key: str) -> str:
+        """Return an item's IMDb id ("tt…") from its external guids, or '' when Plex has none."""
+        srv = await asyncio.to_thread(self._get_server)
+        item = await asyncio.to_thread(srv.fetchItem, int(rating_key))
+        for guid in getattr(item, "guids", None) or []:
+            gid = str(getattr(guid, "id", "") or "")
+            if gid.startswith("imdb://"):
+                return gid.split("imdb://", 1)[1]
+        return ""
+
     async def remove_cleanplex_block(self, rating_key: str) -> dict | None:
         """Take the Cleanplex block out of one item's Plex summary and unlock the summary field.
 

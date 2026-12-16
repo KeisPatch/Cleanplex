@@ -226,6 +226,10 @@ class ClaimApplier:
         for guid in changed:
             events.publish("segments_changed", guid=guid)
             plex_summary.refresh_soon(guid)
+        # Pulled claims are nudity detections too: kids' ratings, PG-13 corroboration and the
+        # parents guide apply to them as to this server's own.
+        from .. import nudity_gate
+        await nudity_gate.evaluate_titles(sorted(changed))
         return counts
 
     async def check_disagreement(self) -> None:

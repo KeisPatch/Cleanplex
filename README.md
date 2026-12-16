@@ -198,6 +198,8 @@ All configuration is done via the **web UI** at `http://your-server:7979/setting
 | Minimum Hits Per Segment | 1 | Flagged frames a cluster needs to be kept. Raise it to cut false positives |
 | Refinement Step | 500 ms | After a segment is found, its window is re-sampled this finely so the thumbnail is the highest-scoring frame and the segment also covers scene frames the coarse scan stepped over. Segments only ever grow; 0 turns it off. The card shows the time the thumbnail frame was taken at (Settings → Segments). Segments found before this existed are refined by a background job inside the scan window, one at a time (no rescan needed); Settings → Segments shows how many are still waiting |
 | Content Ratings | — | Only scan and filter titles matching your selected ratings. `NR` also covers titles Plex reports as "Not Rated" or "Unrated" |
+| Kids and family titles | G, PG, TV-Y, TV-Y7, TV-Y7-FV, TV-G, TV-PG | Ratings whose titles get no nudity scan and whose nudity segments never act (`nudity_excluded_ratings`). Language filtering is unaffected. See [Kids and family titles](#kids-and-family-titles) |
+| Still scan PG titles released before | 1990 | A PG title from before this year is scanned and filtered like any other (`nudity_scan_pg_before_year`) |
 
 ## Detection Pipeline and Accuracy
 
@@ -218,6 +220,37 @@ All configuration is done via the **web UI** at `http://your-server:7979/setting
 5. Rescan to apply new settings to titles already scanned: Settings → *Rescan Titles* with *Scanned by an older scanner* after an update, or *Titles that have segments*.
 
 Detection is statistical: expect some misses and some false positives, and review what matters to you. Imported skip files are human-graded and are the most accurate source where they exist.
+
+## Kids and family titles
+
+NudeNet and SigLIP misread cartoons, claymation and costumes as skin, and a G or PG film has no
+nudity to find. So nudity is gated by the title's Plex rating and year (language filtering is never
+affected):
+
+- **Excluded ratings** (G, PG, TV-Y, TV-Y7, TV-Y7-FV, TV-G, TV-PG by default): the nudity scan is
+  skipped (the language scan still runs) and the title's nudity segments do not act, except a PG
+  released before the cutoff year (1990 by default; PG-13 arrived in 1984 and older PGs can show
+  nudity). A PG with no known year is scanned.
+- **PG-13**: a nudity segment acts only when it is corroborated, meaning NudeNet and SigLIP both
+  flagged it, or its confidence is 0.90 or more. Segments stored before this was recorded count as
+  not corroborated until the title is rescanned.
+- **R, NC-17, unrated, NR, blank or unknown**: unchanged. Nothing can be inferred from a missing rating.
+- **Parents guide**: when a title's guide says it has no sex or nudity, its nudity segments stop
+  acting unless one is 0.90 or more confident. No guide source is enabled: IMDb's pages may not be
+  scraped, and the sanctioned sources (IMDb's Parents Guide data through the IMDb API on AWS Data
+  Exchange, Common Sense Media's partner API) both need a licence. `content_advisory.py` holds the
+  provider interface for when one is available.
+
+Excluded segments stay stored and listed in Browse with the reason (*Excluded by rating*, *Not
+corroborated*, *Parents guide: no nudity*); they are not false positives, do not train the verifier,
+do not play and are not shared with Hayaa. Pulled Hayaa nudity claims are gated the same way. A
+person's own false-positive mark always stands.
+
+Segments already stored are changed by the sweep in Settings → Kids and family titles: **Check
+(dry run)** reports how many segments and titles would change, with ten sample titles, and writes
+nothing; **Apply** runs it; **Undo all** puts every excluded segment back. After the first sweep, saving a new
+ratings list or cutoff year re-sweeps on its own, and new scans, Hayaa pulls and titles re-rated in
+Plex are checked as they happen.
 
 ## Segment Expansion & Skip Logic
 

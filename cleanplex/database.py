@@ -88,6 +88,17 @@ CREATE TABLE IF NOT EXISTS segment_feedback (
 );
 CREATE INDEX IF NOT EXISTS idx_segment_feedback_guid ON segment_feedback(plex_guid);
 
+-- Parents-guide Sex & Nudity severity per title from a ContentAdvisoryProvider (content_advisory.py).
+-- sex_nudity: none | mild | moderate | severe, or '' when the provider had no answer.
+CREATE TABLE IF NOT EXISTS content_advisory (
+    plex_guid   TEXT    PRIMARY KEY,
+    imdb_id     TEXT    DEFAULT '',
+    provider    TEXT    DEFAULT '',
+    sex_nudity  TEXT    DEFAULT '',
+    note        TEXT    DEFAULT '',
+    fetched_at  TEXT    DEFAULT (datetime('now'))
+);
+
 -- Sex-scene detector (sexscene/): what fired for each segment it wrote, its review state and the
 -- thumbnails the review page shows. One row per segments.id with source='sexscene'.
 -- state: active | pending_review | approved | rejected. blank_pending: action is "blank" but the
@@ -538,6 +549,10 @@ DEFAULT_SETTINGS = {
     "log_level": "INFO",
     "excluded_library_ids": "[]",
     "scan_ratings": "[]",  # empty = scan all ratings
+    # Nudity gate (nudity_gate.py): ratings whose titles get no nudity scan or nudity filtering
+    # (language filtering is unaffected), and the year before which a PG title is still scanned.
+    "nudity_excluded_ratings": json.dumps(["G", "PG", "TV-Y", "TV-Y7", "TV-Y7-FV", "TV-G", "TV-PG"]),
+    "nudity_scan_pg_before_year": "1990",
     # Exposed labels for levels 1-2, plus belly, covered and male-breast labels so levels 3
     # and 4 have something to skip. Feet, armpits and faces stay off: too many false positives.
     "scan_labels": json.dumps([
@@ -683,6 +698,10 @@ async def init_db() -> None:
             # placed. Idempotent: new subtitle rows always carry a precision.
             "UPDATE segments SET precision='line' WHERE source='subtitles' AND COALESCE(precision, '')=''",
             "CREATE INDEX IF NOT EXISTS idx_segments_precision ON segments(precision)",
+            # Nudity gate (nudity_gate.py): 1 when NudeNet and SigLIP both flagged frames of the
+            # cluster, 0 when only one did, NULL for segments stored before this was recorded.
+            "ALTER TABLE segments ADD COLUMN corroborated INTEGER",
+            "ALTER TABLE removed_segments ADD COLUMN corroborated INTEGER",
         ]
         for stmt in migrations:
             try:
@@ -1310,6 +1329,15 @@ FP_COMMUNITY = 3
 # Written by the sex-scene detector between its review and auto thresholds (sexual_assault always):
 # inactive like a false positive until a person approves it on the Scene review page.
 FP_PENDING = 4
+# Nudity gate (nudity_gate.py), reversible and re-derived whenever its inputs change. Inactive like
+# the others, but not verdicts: never listed as false positives, never used as retraining samples
+# and never sent to Hayaa. 5: the title's rating is excluded from nudity filtering; 6: a PG-13
+# title's segment that neither both detectors nor a 0.90 confidence corroborate; 7: the title's
+# parents guide says it has no sex or nudity.
+FP_RATING = 5
+FP_UNCORROBORATED = 6
+FP_ADVISORY = 7
+FP_GATE = (FP_RATING, FP_UNCORROBORATED, FP_ADVISORY)
 _ACTIVE = "COALESCE(false_positive, 0) = 0"
 _ACTIVE_S = "COALESCE(s.false_positive, 0) = 0"
 
@@ -1722,7 +1750,8 @@ async def get_verifier_training_rows(max_kept_per_group: int) -> list[dict]:
 # Columns shared by segments and removed_segments, in the order they are copied between them.
 _SEGMENT_COLS = (
     "id, plex_guid, version_id, title, start_ms, end_ms, confidence, thumbnail_path, created_at, labels, category, severity, "
-    "action, channel, source, language, detector, false_positive, hover_status, thumbnail_ms, refined_at"
+    "action, channel, source, language, detector, false_positive, hover_status, thumbnail_ms, refined_at, "
+    "corroborated"
 )
 
 
@@ -1994,7 +2023,7 @@ async def purge_removed_titles(older_than_days: int) -> list[tuple[int, str]]:
             await conn.execute(
                 f"DELETE FROM plex_title_cache WHERE plex_guid IN ({_in(chunk)})", chunk
             )
-            for table in ("hayaa_claims", "hayaa_titles", "sexscene_segments", "sexscene_runs"):
+            for table in ("hayaa_claims", "hayaa_titles", "sexscene_segments", "sexscene_runs", "content_advisory"):
                 await conn.execute(
                     f"DELETE FROM {table} WHERE plex_guid IN ({_in(chunk)})",
                     chunk,
@@ -2376,6 +2405,7 @@ async def insert_segment(
     thumbnail_ms: int | None = None,
     false_positive: int = 0,
     version_id: int | None = None,
+    corroborated: int | None = None,
 ) -> int:
     """Insert one segment and return its row id; false_positive 2 stores a verifier rejection (inactive, undoable).
 
@@ -2391,10 +2421,10 @@ async def insert_segment(
             vid = int(vrow["id"]) if vrow else 0
         cursor = await conn.execute(
             "INSERT INTO segments(plex_guid, version_id, title, start_ms, end_ms, confidence, thumbnail_path, "
-            "labels, category, severity, action, channel, source, detector, thumbnail_ms, false_positive) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "labels, category, severity, action, channel, source, detector, thumbnail_ms, false_positive, corroborated) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (plex_guid, vid, title, start_ms, end_ms, confidence, thumbnail_path, labels,
-             category, severity, action, channel, source, detector, thumbnail_ms, false_positive),
+             category, severity, action, channel, source, detector, thumbnail_ms, false_positive, corroborated),
         )
         segment_id = cursor.lastrowid
         # A rescan rewrites segments, so a window the user already marked as a false
@@ -3402,15 +3432,26 @@ async def get_existing_guids(guids: list[str]) -> set[str]:
 
 async def refresh_scan_job_metadata_batch(
     items: list[tuple[str, str, str, str, str, int | None, str, str, str]],
-) -> None:
+) -> list[str]:
     """Update mutable Plex metadata for multiple existing scan jobs in a single transaction.
 
     Each item is (plex_guid, title, file_path, rating_key, content_rating, year, show_guid, show_rating_key, part_files).
-    Does not touch scan status or progress.
+    Does not touch scan status or progress. Returns the guids whose content rating or year changed
+    (the nudity gate re-checks those).
     """
     if not items:
-        return
+        return []
     async with get_connection() as conn:
+        before: dict[str, tuple] = {}
+        guids = [it[0] for it in items]
+        for i in range(0, len(guids), 500):
+            chunk = guids[i:i + 500]
+            for row in await conn.execute_fetchall(
+                f"SELECT plex_guid, COALESCE(content_rating, '') AS cr, year FROM scan_jobs WHERE plex_guid IN ({_in(chunk)})",
+                chunk,
+            ):
+                before[row["plex_guid"]] = (row["cr"], row["year"])
+        changed = [it[0] for it in items if it[0] in before and before[it[0]] != ((it[4] or ""), it[5])]
         await conn.executemany(
             "UPDATE scan_jobs SET title=?, file_path=?, part_files=?, rating_key=?, content_rating=?, year=?,"
             # Clear cached content key only if the file path changed so existing files are never rehashed (#235).
@@ -3437,6 +3478,7 @@ async def refresh_scan_job_metadata_batch(
              for plex_guid, _t, file_path, _rk, _cr, _yr, _sg, _srk, part_files in items],
         )
         await conn.commit()
+    return changed
 
 
 async def get_scan_jobs(status: str | None = None) -> list[dict]:
@@ -5448,3 +5490,107 @@ async def get_sexscene_run(version_id: int) -> dict | None:
     async with get_connection() as conn:
         row = await (await conn.execute("SELECT * FROM sexscene_runs WHERE version_id=?", (version_id,))).fetchone()
         return dict(row) if row else None
+
+
+# ── Nudity gate ──────────────────────────────────────────────────────────────
+
+# Sources whose nudity segments the gate governs: this server's detectors and pulled Hayaa claims
+# (other servers' detectors). Imported skip files are the user's own data and are never gated.
+NUDITY_GATE_SOURCES = ("scanner", "siglip", "hayaa")
+
+
+async def get_nudity_gate_rows(guids: list[str] | None = None) -> list[dict]:
+    """Return the nudity detector segments the gate may change, with what it decides from.
+
+    Only rows that act or carry a gate state (false_positive 0, 5, 6, 7): a person's mark, a verifier
+    or community rejection and a pending review are never touched. Each row: id, plex_guid, title,
+    false_positive, confidence, corroborated, content_rating, year, sex_nudity ('' when unknown).
+    guids limits it to those titles (chunked); None means every title.
+    """
+    base = (
+        "SELECT s.id, s.plex_guid, COALESCE(j.title, s.title) AS title, COALESCE(s.false_positive, 0) AS false_positive, "
+        "COALESCE(s.confidence, 0) AS confidence, s.corroborated, COALESCE(j.content_rating, '') AS content_rating, "
+        "j.year, COALESCE(a.sex_nudity, '') AS sex_nudity "
+        "FROM segments s JOIN scan_jobs j ON j.plex_guid = s.plex_guid "
+        "LEFT JOIN content_advisory a ON a.plex_guid = s.plex_guid "
+        f"WHERE s.category = 'nudity' AND s.source IN ({_in(list(NUDITY_GATE_SOURCES))}) "
+        f"AND COALESCE(s.false_positive, 0) IN (0, {', '.join(str(c) for c in FP_GATE)})"
+    )
+    async with get_connection() as conn:
+        if guids is None:
+            rows = await conn.execute_fetchall(base, NUDITY_GATE_SOURCES)
+            return [dict(r) for r in rows]
+        out: list[dict] = []
+        for i in range(0, len(guids), 500):
+            chunk = guids[i:i + 500]
+            rows = await conn.execute_fetchall(
+                f"{base} AND s.plex_guid IN ({_in(chunk)})", (*NUDITY_GATE_SOURCES, *chunk)
+            )
+            out.extend(dict(r) for r in rows)
+        return out
+
+
+async def set_nudity_gate_states(changes: dict[int, int]) -> int:
+    """Apply {segment_id: false_positive} for gate states in one transaction; return rows changed.
+
+    Guarded so it only ever moves a row between 0 and the gate states: a row a person marked
+    since it was read keeps their mark.
+    """
+    if not changes:
+        return 0
+    allowed = (0, *FP_GATE)
+    by_value: dict[int, list[int]] = {}
+    for seg_id, value in changes.items():
+        if value not in allowed:
+            raise ValueError(f"not a gate state: {value}")
+        by_value.setdefault(value, []).append(seg_id)
+    changed = 0
+    async with get_connection() as conn:
+        for value, ids in by_value.items():
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                cur = await conn.execute(
+                    f"UPDATE segments SET false_positive=? WHERE id IN ({_in(chunk)}) "
+                    f"AND COALESCE(false_positive, 0) IN ({_in(list(allowed))})",
+                    (value, *chunk, *allowed),
+                )
+                changed += cur.rowcount
+        await conn.commit()
+    return changed
+
+
+async def get_content_advisory(plex_guid: str) -> dict | None:
+    """Return the cached parents-guide row for a title, or None."""
+    async with get_connection() as conn:
+        row = await (await conn.execute(
+            "SELECT plex_guid, imdb_id, provider, sex_nudity, note, fetched_at FROM content_advisory WHERE plex_guid=?",
+            (plex_guid,),
+        )).fetchone()
+        return dict(row) if row else None
+
+
+async def set_content_advisory(plex_guid: str, imdb_id: str, provider: str, sex_nudity: str, note: str) -> None:
+    """Cache a provider's parents-guide answer for a title (replacing any earlier one)."""
+    async with get_connection() as conn:
+        await conn.execute(
+            "INSERT OR REPLACE INTO content_advisory(plex_guid, imdb_id, provider, sex_nudity, note, fetched_at) "
+            "VALUES(?,?,?,?,?, datetime('now'))",
+            (plex_guid, imdb_id, provider, sex_nudity, note),
+        )
+        await conn.commit()
+
+
+async def get_guids_without_advisory(max_age_days: int, limit: int) -> list[dict]:
+    """Return up to `limit` titles with nudity segments and no advisory row younger than max_age_days.
+
+    Each: plex_guid, rating_key. Used to fill the cache a few titles at a time.
+    """
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(
+            "SELECT DISTINCT j.plex_guid, j.rating_key FROM scan_jobs j "
+            "JOIN segments s ON s.plex_guid = j.plex_guid AND s.category = 'nudity' "
+            "LEFT JOIN content_advisory a ON a.plex_guid = j.plex_guid "
+            "WHERE a.plex_guid IS NULL OR a.fetched_at < datetime('now', ?) LIMIT ?",
+            (f"-{int(max_age_days)} days", limit),
+        )
+        return [dict(r) for r in rows]

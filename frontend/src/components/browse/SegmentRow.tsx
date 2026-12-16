@@ -86,6 +86,12 @@ export default function SegmentRow({ seg, onPreview, onChange, onDeleted }: Prop
             <span className="text-xs text-muted">{t('common_seconds_short', { count: Math.round((seg.end_ms - seg.start_ms) / 1000) })}</span>
             <SegmentOriginBadge seg={seg} />
             {seg.false_positive && <FalsePositiveTag autoRejected={seg.auto_rejected} />}
+            {/* Kept out of playback by the nudity gate (rating, PG-13 corroboration, parents guide); reversible from Settings. */}
+            {seg.excluded_reason && (
+              <span className="text-[10px] px-1.5 py-0.5 rounded border whitespace-nowrap bg-sky-400/10 border-sky-400/30 text-sky-300">
+                {t(`gate_reason_${seg.excluded_reason}` as any)}
+              </span>
+            )}
           </div>
           {labels.length > 0 && (
             <div className="flex flex-wrap gap-1">

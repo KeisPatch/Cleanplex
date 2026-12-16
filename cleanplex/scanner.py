@@ -891,6 +891,19 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
             await db.update_scan_job_status(plex_guid, "failed", error_msg=f"File not found: {p}", version_id=vid)
             return
 
+    # Kids' and family ratings get no nudity scan (nudity_gate): the detectors are skipped and the
+    # title's stored segments are left as they are (the gate keeps them from acting), but its
+    # language scan still runs. Applies to a forced scan too: the rating, not the queue, decides.
+    from . import nudity_gate
+    if await nudity_gate.skips_nudity_scan(job):
+        logger.info("Skipping nudity scan of %s: rating '%s' is excluded; language scan only",
+                    title, job.get("content_rating") or "")
+        await db.update_scan_job_status(plex_guid, "done", progress=1.0, scan_version=SCAN_VERSION, version_id=vid)
+        subtitle_scanner.schedule_scan(plex_guid, title, file_path, vid)
+        await nudity_gate.evaluate_titles([plex_guid])
+        events.publish("scan_finished", guid=plex_guid)
+        return
+
     async with _state_lock:
         _current_guids.add(plex_guid)
         if vid is not None:
@@ -1095,6 +1108,9 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
                     thumbnail_ms=cluster_best_ms,
                     false_positive=db.FP_VERIFIER if rejected else 0,
                     version_id=vid,
+                    # Both detectors saw it: NudeNet on some frames, SigLIP (which only looks at
+                    # frames NudeNet passed over) on others. The nudity gate's PG-13 rule reads this.
+                    corroborated=int(cluster_nudenet_hits > 0 and cluster_max_siglip_run > 0),
                 )
                 if not rejected:
                     segments_inserted += 1
@@ -1211,6 +1227,8 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
         # The language step: queued, not awaited, so this worker moves on to the next video at once.
         # The scan above cleared the version's segments, subtitle ones included, so it always runs.
         subtitle_scanner.schedule_scan(plex_guid, title, file_path, vid)
+        from . import nudity_gate
+        await nudity_gate.evaluate_titles([plex_guid])  # PG-13 corroboration and parents guide
         if first_scan:
             from .sexscene import detector as sexscene_detector
             sexscene_detector.schedule(plex_guid, vid)  # no-op unless SEXSCENE_DETECTOR=1

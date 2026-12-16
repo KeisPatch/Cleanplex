@@ -84,6 +84,8 @@ export interface Segment {
   false_positive?: boolean
   /** Inactive because the verifier rejected it (not a mark by you); restore it if it was real. */
   auto_rejected?: boolean
+  /** Inactive because the nudity gate excluded it: '' when it acts. Not a false positive. */
+  excluded_reason?: '' | 'rating' | 'not_corroborated' | 'parents_guide'
 }
 
 export interface ScannerStatus {

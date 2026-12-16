@@ -1,3 +1,4 @@
+import NudityGateCard from '../components/NudityGateCard'
 import { useEffect, useState } from 'react'
 import { api } from '../api/client'
 import { CheckCircle2, XCircle, Loader2, Eye, EyeOff, RotateCcw } from 'lucide-react'
@@ -37,6 +38,8 @@ interface Settings {
   log_level: string
   excluded_library_ids: string
   scan_ratings: string
+  nudity_excluded_ratings: string
+  nudity_scan_pg_before_year: string
   scan_labels: string
   siglip_enabled: string
   siglip_threshold: string
@@ -95,6 +98,8 @@ const DEFAULT: Settings = {
   log_level: 'INFO',
   excluded_library_ids: '[]',
   scan_ratings: '[]',
+  nudity_excluded_ratings: '["G","PG","TV-Y","TV-Y7","TV-Y7-FV","TV-G","TV-PG"]',
+  nudity_scan_pg_before_year: '1990',
   scan_labels: '["FEMALE_BREAST_EXPOSED","FEMALE_GENITALIA_EXPOSED","MALE_GENITALIA_EXPOSED","ANUS_EXPOSED","BUTTOCKS_EXPOSED","BELLY_EXPOSED","FEMALE_BREAST_COVERED","FEMALE_GENITALIA_COVERED","BUTTOCKS_COVERED","MALE_BREAST_EXPOSED"]',
   siglip_enabled: '0',
   siglip_threshold: '0.3',
@@ -500,6 +505,15 @@ export default function SettingsPage() {
                   </div>
                 </Card>
               )}
+
+              <Card title={t('gate_title')} desc={t('gate_desc')}>
+                <NudityGateCard
+                  excluded={form.nudity_excluded_ratings}
+                  year={form.nudity_scan_pg_before_year}
+                  onExcluded={v => setForm(f => ({ ...f, nudity_excluded_ratings: v }))}
+                  onYear={v => setForm(f => ({ ...f, nudity_scan_pg_before_year: v }))}
+                />
+              </Card>
 
               <Card title={t('settings_scan_ratings')} desc={t('settings_scan_ratings_desc')}>
                 {/* The ratings the libraries hold (#219), normalized the way the scanner compares them, so
