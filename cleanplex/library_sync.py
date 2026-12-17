@@ -26,6 +26,7 @@ from . import database as db
 from . import events
 from . import importers
 from .logger import get_logger
+from .plex_client import is_transient_plex_error
 from .scanner import enqueue_many, enqueue_versions, rating_allowed
 
 logger = get_logger(__name__)
@@ -109,11 +110,18 @@ async def incremental_pass(client) -> int:
         started = int(time.time())
         mark = await db.get_setting(HWM_KEY.format(section.section_id), "")
         since = int(mark) - HWM_OVERLAP_S if mark else started - FIRST_LOOKBACK_S
-        async for _start, items in _pages(client, section, since, size, delay):
-            seen += len(items)
-            await process_items(items, scan_ratings)
-        # Only after every page went through: a failure leaves the mark where it was, so the
-        # next poll asks again from the same point.
+        try:
+            async for _start, items in _pages(client, section, since, size, delay):
+                seen += len(items)
+                await process_items(items, scan_ratings)
+        except Exception as exc:
+            if is_transient_plex_error(exc):
+                raise  # Plex is down even after backoff: the other sections would fail too
+            # One section's bad data must not hold up the others; its mark stays, so the next
+            # poll asks again from the same point.
+            logger.warning("Library section %s failed (%s); trying again next pass", section.title, exc)
+            continue
+        # Only after every page went through: a failure leaves the mark where it was.
         await db.set_setting(HWM_KEY.format(section.section_id), str(started))
     return seen
 
@@ -145,16 +153,23 @@ async def full_pass(client, sessions_active=None) -> bool:
     last_check = 0.0
     for section in order[first:]:
         start = cursor["start"] if section.section_id == cursor["section"] else 0
-        async for page_start, items in _pages(client, section, None, size, delay, start=start):
-            await process_items(items, scan_ratings)
-            cursor.update(section=section.section_id, start=page_start + size)
-            await db.set_setting(FULL_CURSOR_KEY, json.dumps(cursor))
-            if sessions_active is not None and time.monotonic() - last_check >= SESSION_CHECK_S:
-                last_check = time.monotonic()
-                if await sessions_active():
-                    logger.info("Full library pass paused while Plex is playing (at %s, item %d)",
-                                section.title, page_start + size)
-                    return False
+        try:
+            async for page_start, items in _pages(client, section, None, size, delay, start=start):
+                await process_items(items, scan_ratings)
+                cursor.update(section=section.section_id, start=page_start + size)
+                await db.set_setting(FULL_CURSOR_KEY, json.dumps(cursor))
+                if sessions_active is not None and time.monotonic() - last_check >= SESSION_CHECK_S:
+                    last_check = time.monotonic()
+                    if await sessions_active():
+                        logger.info("Full library pass paused while Plex is playing (at %s, item %d)",
+                                    section.title, page_start + size)
+                        return False
+        except Exception as exc:
+            if is_transient_plex_error(exc):
+                raise  # resumes from the cursor on a later tick
+            # Bad data in one section: go on with the next; tomorrow's pass tries it again.
+            logger.warning("Full library pass: section %s failed (%s); going on with the next",
+                           section.title, exc)
     await db.set_setting(FULL_LAST_KEY, today)
     await db.set_setting(FULL_CURSOR_KEY, "")
     logger.info("Full library pass finished")

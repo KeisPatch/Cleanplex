@@ -72,8 +72,8 @@ async def test_incremental_pass_without_a_mark_looks_back_one_day(setup_db):
 async def test_incremental_pass_keeps_the_mark_when_plex_fails(setup_db):
     await db.set_setting("library_hwm:1", "1000000")
     plex = FakePlex({"1": 10})
-    plex.get_library_page = AsyncMock(side_effect=RuntimeError("plex down"))
-    with pytest.raises(RuntimeError):
+    plex.get_library_page = AsyncMock(side_effect=requests.exceptions.ConnectionError("plex down"))
+    with pytest.raises(requests.exceptions.ConnectionError):
         await library_sync.incremental_pass(plex)
     assert await db.get_setting("library_hwm:1") == "1000000"
 
@@ -304,3 +304,46 @@ async def test_settings_store_pacing_and_defaults_exist(setup_db):
     assert r.status_code == 200
     assert await db.get_setting("plex_page_delay_ms") == "2000"
     assert await db.get_setting("library_full_sync_time") == "04:15"
+
+
+# ── One bad section does not hold up the others ──────────────────────────────
+
+async def test_incremental_pass_goes_on_after_a_section_fails_and_keeps_its_mark(setup_db):
+    await db.set_setting("library_hwm:1", "1000000")
+    plex = FakePlex({"1": 10, "2": 10}, updated={"1": 2, "2": 2})
+    real = plex.get_library_page
+
+    async def page(section_id, *a, **k):
+        if section_id == "1":
+            raise ValueError("21 values for 23 columns")
+        return await real(section_id, *a, **k)
+
+    plex.get_library_page = page
+    with patch.object(library_sync, "enqueue_versions", new=AsyncMock()):
+        assert await library_sync.incremental_pass(plex) == 2
+    assert await db.get_setting("library_hwm:1") == "1000000"
+    assert int(await db.get_setting("library_hwm:2")) >= int(time.time()) - 5
+
+
+async def test_incremental_pass_stops_when_plex_is_down(setup_db):
+    plex = FakePlex({"1": 10, "2": 10})
+    plex.get_library_page = AsyncMock(side_effect=requests.exceptions.ConnectionError("refused"))
+    with pytest.raises(requests.exceptions.ConnectionError):
+        await library_sync.incremental_pass(plex)
+    assert plex.get_library_page.await_count == 1
+
+
+async def test_full_pass_goes_on_with_the_next_section_after_a_failure(setup_db):
+    plex = FakePlex({"1": 50, "2": 30})
+    real = plex.get_library_page
+
+    async def page(section_id, *a, **k):
+        if section_id == "1":
+            raise ValueError("bad row")
+        return await real(section_id, *a, **k)
+
+    plex.get_library_page = page
+    with patch.object(library_sync, "enqueue_versions", new=AsyncMock()), \
+         patch.object(library_sync.asyncio, "sleep", AsyncMock()):
+        assert await library_sync.full_pass(plex) is True
+    assert len(await db.get_scan_jobs_by_guids([f"2-{n}" for n in range(30)])) == 30

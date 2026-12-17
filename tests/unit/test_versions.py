@@ -281,6 +281,16 @@ async def test_library_watcher_adds_second_version_and_removes_one_without_losin
     assert rem is not None and rem["version_id"] == v1080_after["id"] and rem["content_key"] == "ck_1080"
     assert [s["id"] for s in await db.get_removed_segments("g1")] == [seg_1080]
 
+    # Fourth pass: the same 1080p file comes back. Its archived segment returns under the new
+    # version id (this raised "21 values for 23 columns" once segments gained columns, 2026-12-17).
+    item4 = _make_item([("m1080", str(f_1080), 101), ("m4k", str(f_4k), 102)])
+    with patch.object(library_sync, "enqueue_versions", new=AsyncMock()):
+        await library_sync.process_items([item4], set())
+
+    back = next(v for v in await db.get_title_versions("g1") if v["plex_media_id"] == "m1080")
+    assert [s["id"] for s in await db.get_segments_for_version(back["id"])] == [seg_1080]
+    assert await db.get_removed_segments("g1") == []
+
 
 # ── Scanner isolation per version ─────────────────────────────────────────────
 

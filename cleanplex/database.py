@@ -3397,10 +3397,10 @@ async def sync_title_versions_batch(items: list[dict]) -> dict[str, list]:
                     )
                 old_vid = rrow["version_id"]
                 await conn.execute(
+                    # Same column list as the insert, with the returning version's new id: a
+                    # hand-written list fell behind when columns were added (21 values for 23).
                     f"INSERT OR IGNORE INTO segments({_SEGMENT_COLS}) "
-                    f"SELECT id, plex_guid, ?, title, start_ms, end_ms, confidence, thumbnail_path, created_at, "
-                    "labels, category, severity, action, channel, source, language, detector, false_positive, "
-                    "hover_status, thumbnail_ms, refined_at FROM removed_segments WHERE version_id=?",
+                    f"SELECT {_SEGMENT_COLS.replace('version_id', '?', 1)} FROM removed_segments WHERE version_id=?",
                     (new_vid, old_vid),
                 )
                 await conn.execute("DELETE FROM removed_segments WHERE version_id=?", (old_vid,))
