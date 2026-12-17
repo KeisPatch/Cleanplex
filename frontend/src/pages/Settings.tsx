@@ -55,6 +55,11 @@ interface Settings {
   hover_window_start: string
   hover_window_end: string
   plex_summary_enabled: string
+  library_poll_interval_s: string
+  library_full_sync_time: string
+  plex_page_size: string
+  plex_page_delay_ms: string
+  cast_chunk_delay_ms: string
 }
 
 // Seven sections grouped by what the user is doing (#236). Users, Hayaa and Maintenance save or act
@@ -116,6 +121,11 @@ const DEFAULT: Settings = {
   hover_window_start: '00:00',
   hover_window_end: '07:00',
   plex_summary_enabled: '0',
+  library_poll_interval_s: '300',
+  library_full_sync_time: '03:30',
+  plex_page_size: '100',
+  plex_page_delay_ms: '1000',
+  cast_chunk_delay_ms: '250',
 }
 
 // A <label> around the control, so each box is named by its label for screen readers (#238).
@@ -485,6 +495,27 @@ export default function SettingsPage() {
                       {checkbox('hover_when_idle', t('settings_hover_when_idle'), t('settings_hover_when_idle_hint'), form.hover_previews_enabled === '0')}
                     </div>
                   </div>
+                </div>
+              </Card>
+
+              {/* How hard Hayaa asks Plex for library changes: small incremental checks, one paced full pass a day. */}
+              <Card title={t('settings_library_sync')} desc={t('settings_library_sync_desc')}>
+                <div className="space-y-4">
+                  <Field label={t('settings_library_poll')} hint={t('settings_library_poll_hint')} unit={t('unit_seconds_short')}>
+                    <input type="number" min="60" max="3600" step="60" value={form.library_poll_interval_s} onChange={set('library_poll_interval_s')} className={numCls} />
+                  </Field>
+                  <Field label={t('settings_library_full_sync')} hint={t('settings_library_full_sync_hint')}>
+                    <input type="time" value={form.library_full_sync_time} onChange={set('library_full_sync_time')} className={timeCls} />
+                  </Field>
+                  <Field label={t('settings_plex_page_size')} hint={t('settings_plex_page_size_hint')}>
+                    <input type="number" min="10" max="100" step="10" value={form.plex_page_size} onChange={set('plex_page_size')} className={numCls} />
+                  </Field>
+                  <Field label={t('settings_plex_page_delay')} hint={t('settings_plex_page_delay_hint')} unit={t('unit_ms_short')}>
+                    <input type="number" min="0" max="60000" step="250" value={form.plex_page_delay_ms} onChange={set('plex_page_delay_ms')} className={numCls} />
+                  </Field>
+                  <Field label={t('settings_cast_delay')} hint={t('settings_cast_delay_hint')} unit={t('unit_ms_short')}>
+                    <input type="number" min="0" max="5000" step="50" value={form.cast_chunk_delay_ms} onChange={set('cast_chunk_delay_ms')} className={numCls} />
+                  </Field>
                 </div>
               </Card>
 

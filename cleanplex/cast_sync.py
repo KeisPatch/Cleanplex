@@ -12,6 +12,7 @@ logger = get_logger(__name__)
 BATCH = 200            # keys per round; Plex is asked in chunks of plex_client.CAST_CHUNK
 PAUSE_BETWEEN_S = 5    # between rounds, so a first sync of a large library does not hammer Plex
 IDLE_S = 600           # nothing left to sync: look again for new titles after this long
+CHUNK_DELAY_MS = 250   # default cast_chunk_delay_ms between metadata requests
 
 
 PHOTOS_MARK = "cast_photos_v1"  # set once every title was queued again to pick up actor photos (#227)
@@ -27,7 +28,12 @@ async def sync_cast_once(get_client_fn) -> int:
     if not keys:
         return 0
     photos: dict[str, str] = {}
-    cast = await get_client_fn().get_cast(keys, photos=photos)
+    try:
+        delay_ms = max(0, min(5000, int(await db.get_setting("cast_chunk_delay_ms", str(CHUNK_DELAY_MS)))))
+    except ValueError:
+        delay_ms = CHUNK_DELAY_MS
+    # One chunked request at a time, delay_ms apart: never a burst of per-title lookups.
+    cast = await get_client_fn().get_cast(keys, photos=photos, delay_s=delay_ms / 1000.0)
     await db.replace_cast(cast)
     await db.put_actor_photos(photos)
     return len(cast)

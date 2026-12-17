@@ -61,6 +61,26 @@ class ActiveSession:
 
 CAST_CHUNK = 40   # rating keys per metadata request; keeps the URL and response modest
 MAX_CAST = 40     # billed roles kept per title; Plex lists extras and bit parts after the leads
+CAST_CHUNK_DELAY_S = 0.25  # between metadata chunk requests where no setting applies (summary cleanup)
+
+# Backoff for a Plex timeout or 5xx (call_with_backoff): 5, 10, 20, 40 ... seconds, capped at 5 min.
+PLEX_BACKOFF_START_S = 5
+PLEX_BACKOFF_CAP_S = 300
+PLEX_MAX_ATTEMPTS = 6
+
+
+def is_transient_plex_error(exc: Exception) -> bool:
+    """True for a timeout, a refused or dropped connection, or a 5xx from Plex: worth waiting out.
+
+    plexapi raises requests' own exceptions for network trouble and BadRequest("(503) ...") style
+    messages for HTTP errors, so the status is read from the message.
+    """
+    import requests
+
+    if isinstance(exc, (requests.exceptions.Timeout, requests.exceptions.ConnectionError,
+                        httpx.TimeoutException, httpx.ConnectError, TimeoutError)):
+        return True
+    return re.match(r"\(5\d\d\)", str(exc).strip()) is not None
 
 
 @dataclass
@@ -550,26 +570,54 @@ class PlexClient:
             logger.warning("Failed to fetch items for section %s: %s", section_id, exc)
             return []
 
-        def _parse() -> list[MediaItem]:
-            parsed = []
-            for item in raw_items:
-                try:
-                    media_item = self._media_item_from_plex(item, section_id, section.title)
-                    if media_item:
-                        parsed.append(media_item)
-                except Exception as exc:
-                    logger.debug("Error parsing library item: %s", exc)
-            return parsed
-
         # Thousands of items: parse off the event loop so polling and the API stay responsive.
-        return await asyncio.to_thread(_parse)
+        return await asyncio.to_thread(self._parse_listing, raw_items, section_id, section.title)
 
-    async def get_cast(self, rating_keys: list[str], photos: dict[str, str] | None = None) -> dict[str, list[str]]:
+    def _parse_listing(self, raw_items: list, section_id: str, section_title: str) -> list[MediaItem]:
+        """MediaItems from listed (partial) Plex objects, without plexapi re-fetching any of them.
+
+        plexapi reloads a partial object, one /library/metadata/<key> request each, whenever an
+        attribute it reads is empty. Episodes are listed without a year, so every library pass
+        re-fetched nearly every episode one by one (~21,600 requests, 2026-12-17). The listing has
+        everything this needs; an empty field stays empty.
+        """
+        parsed = []
+        for item in raw_items:
+            try:
+                item._autoReload = False
+                media_item = self._media_item_from_plex(item, section_id, section_title)
+                if media_item:
+                    parsed.append(media_item)
+            except Exception as exc:
+                logger.debug("Error parsing library item: %s", exc)
+        return parsed
+
+    async def get_library_page(self, section_id: str, section_type: str, section_title: str,
+                               start: int, size: int, since: int | None = None) -> list[MediaItem]:
+        """One page of a section's movies (or a show section's episodes), *size* items from *start*.
+
+        With *since* (epoch seconds) only items Plex updated at or after it: a new title and a new
+        version of an existing title both update it. A timeout or 5xx is retried with backoff.
+        """
+        libtype = 4 if section_type == "show" else 1
+        key = f"/library/sections/{section_id}/all?type={libtype}&includeGuids=1"
+        if since is not None:
+            key += f"&updatedAt>>={int(since)}"
+        srv = await asyncio.to_thread(self._get_server)
+        # maxresults=size: fetchItems otherwise keeps paging until it has the whole section.
+        raw_items = await self.call_with_backoff(
+            "library page", srv.fetchItems, key,
+            container_start=int(start), container_size=int(size), maxresults=int(size))
+        return await asyncio.to_thread(self._parse_listing, raw_items, section_id, section_title)
+
+    async def get_cast(self, rating_keys: list[str], photos: dict[str, str] | None = None,
+                       delay_s: float = 0.0) -> dict[str, list[str]]:
         """Return {rating_key: [actor names]} for movies or shows, fetching them in one request per chunk.
 
         Plex's bulk section listing omits cast, so the full metadata is read here. A rating key
         Plex no longer has comes back with an empty cast (#180). When *photos* is given it is
         filled with {actor: photo URL} from the same responses (#227), at no extra request.
+        Requests go one at a time, *delay_s* apart (cast_chunk_delay_ms).
         """
         out: dict[str, list[str]] = {}
         srv = await asyncio.to_thread(self._get_server)
@@ -584,20 +632,51 @@ class PlexClient:
             return [r.tag for r in roles]
 
         for i in range(0, len(rating_keys), CAST_CHUNK):
-            chunk = rating_keys[i:i + CAST_CHUNK]
-            try:
-                items = await asyncio.to_thread(srv.fetchItems, "/library/metadata/" + ",".join(chunk))
-                out.update({str(item.ratingKey): roles_of(item) for item in items})
-            except NotFound:
-                # One rating key Plex no longer has makes the whole batch 404. Ask one by one and
-                # record the missing ones as having no cast, so they stop blocking the queue.
-                for key in chunk:
-                    try:
-                        items = await asyncio.to_thread(srv.fetchItems, f"/library/metadata/{key}")
-                        out[key] = roles_of(items[0]) if items else []
-                    except NotFound:
-                        out[key] = []
+            if i:
+                await asyncio.sleep(delay_s)
+            items, missing = await self._fetch_metadata(srv, rating_keys[i:i + CAST_CHUNK], delay_s)
+            out.update({str(item.ratingKey): roles_of(item) for item in items})
+            # Recorded as having no cast, so a key Plex no longer has stops blocking the queue.
+            out.update({key: [] for key in missing})
         return out
+
+    async def _fetch_metadata(self, srv, keys: list[str], delay_s: float) -> tuple[list, list[str]]:
+        """Full metadata for *keys* in one request; return (items, keys Plex no longer has).
+
+        One missing key makes the whole request 404. The chunk is then split in halves rather than
+        asked key by key, so a stale key costs about 2*log2(chunk) requests instead of one per key
+        (asking one by one was part of a storm of ~2,900 single lookups a minute, 2026-12-17).
+        """
+        try:
+            return await self.call_with_backoff(
+                "metadata", srv.fetchItems, "/library/metadata/" + ",".join(keys)), []
+        except NotFound:
+            if len(keys) == 1:
+                return [], list(keys)
+        mid = len(keys) // 2
+        left, left_missing = await self._fetch_metadata(srv, keys[:mid], delay_s)
+        if delay_s:
+            await asyncio.sleep(delay_s)
+        right, right_missing = await self._fetch_metadata(srv, keys[mid:], delay_s)
+        return left + right, left_missing + right_missing
+
+    async def call_with_backoff(self, what: str, fn, *args, **kwargs):
+        """Run a blocking plexapi call in a thread, retrying a Plex timeout or 5xx with backoff.
+
+        Waits 5 s, 10 s, 20 s ... capped at PLEX_BACKOFF_CAP_S between attempts instead of firing the
+        next request at a struggling Plex, with one WARNING per wait; gives up (re-raises) after
+        PLEX_MAX_ATTEMPTS. Anything else (404, 401, a bad request) is raised at once.
+        """
+        delay = PLEX_BACKOFF_START_S
+        for attempt in range(1, PLEX_MAX_ATTEMPTS + 1):
+            try:
+                return await asyncio.to_thread(fn, *args, **kwargs)
+            except Exception as exc:
+                if attempt == PLEX_MAX_ATTEMPTS or not is_transient_plex_error(exc):
+                    raise
+                logger.warning("Plex %s request failed (%s); retrying in %d s", what, exc, delay)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, PLEX_BACKOFF_CAP_S)
 
     def _media_item_from_plex(self, item: Any, library_id: str, library_title: str) -> MediaItem | None:
         try:
@@ -777,16 +856,10 @@ class PlexClient:
                                   "locked": self._summary_locked(item)})
 
         for i in range(0, len(rating_keys), CAST_CHUNK):
-            chunk = rating_keys[i:i + CAST_CHUNK]
-            try:
-                collect(await asyncio.to_thread(srv.fetchItems, "/library/metadata/" + ",".join(chunk)))
-            except NotFound:
-                # One missing key 404s the whole chunk (see get_cast): ask one by one.
-                for key in chunk:
-                    try:
-                        collect(await asyncio.to_thread(srv.fetchItems, f"/library/metadata/{key}"))
-                    except NotFound:
-                        pass
+            if i:
+                await asyncio.sleep(CAST_CHUNK_DELAY_S)
+            items, _missing = await self._fetch_metadata(srv, rating_keys[i:i + CAST_CHUNK], CAST_CHUNK_DELAY_S)
+            collect(items)
         return found
 
     @staticmethod

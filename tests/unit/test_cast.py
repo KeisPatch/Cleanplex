@@ -68,7 +68,7 @@ async def test_sync_cast_once_stores_what_plex_returns(setup_db):
     await _job("m1", "10")
 
     class FakeClient:
-        async def get_cast(self, keys, photos=None):
+        async def get_cast(self, keys, photos=None, delay_s=0.0):
             return {k: ["Jane Roe"] for k in keys}
 
     assert await cast_sync.sync_cast_once(lambda: FakeClient()) == 1
@@ -127,7 +127,7 @@ async def test_first_sync_with_photos_refetches_every_title_once(setup_db):
     asked = []
 
     class FakeClient:
-        async def get_cast(self, keys, photos=None):
+        async def get_cast(self, keys, photos=None, delay_s=0.0):
             asked.append(list(keys))
             photos["Jane"] = "https://img/jane.jpg"
             return {k: ["Jane"] for k in keys}

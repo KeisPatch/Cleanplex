@@ -28,13 +28,18 @@ RUN if [ "$SEXSCENE_AUDIO" = "1" ]; then \
       pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cu121 \
       && pip install --no-cache-dir "panns-inference>=0.1.1"; \
     fi
-# NVIDIA GPU for Whisper (word timing): CTranslate2 needs cuBLAS and cuDNN 9 for CUDA 12, which its
-# wheel does not include. Without them it loaded models onto the GPU and then failed every line on
-# libcublas.so.12 (2026-12-15). Detection stays on onnxruntime for the CPU (see ort_runtime.providers).
-# Without a GPU in the container Whisper uses the CPU. CLEANPLEX_GPU=0: about 1.3 GB smaller.
+# NVIDIA GPU for Whisper (word timing) and detection, on one CUDA 12 stack. CTranslate2 needs cuBLAS
+# and cuDNN 9 for CUDA 12, which its wheel does not include (it failed every line on libcublas.so.12
+# without them, 2026-12-15). onnxruntime-gpu replaces the CPU onnxruntime so NudeNet and SigLIP can
+# use CUDAExecutionProvider (CLEANPLEX_ORT_DEVICE=cuda|auto, ort_runtime.providers); 1.23.2 is the
+# newest onnxruntime-gpu built for CUDA 12 (1.24 and later want CUDA 13, a second ~2 GB of libraries).
+# The CPU onnxruntime is removed first: both install the same package directory. Without a GPU in the
+# container everything runs on the CPU. CLEANPLEX_GPU=0: about 2.7 GB smaller.
 ARG CLEANPLEX_GPU=1
 RUN if [ "$CLEANPLEX_GPU" = "1" ]; then \
-      pip install --no-cache-dir nvidia-cublas-cu12 "nvidia-cudnn-cu12>=9,<10"; \
+      pip uninstall -y onnxruntime \
+      && pip install --no-cache-dir --default-timeout=180 --retries 10 "onnxruntime-gpu==1.23.2" \
+           nvidia-cublas-cu12 "nvidia-cudnn-cu12>=9,<10" nvidia-cuda-runtime-cu12 nvidia-curand-cu12 nvidia-cufft-cu12; \
     fi
 COPY cleanplex ./cleanplex
 COPY --from=frontend /build/cleanplex/web/static ./cleanplex/web/static
@@ -50,7 +55,7 @@ ENV CLEANPLEX_DATA=/data \
     CLEANPLEX_PROXY_HOST=127.0.0.1 \
     CLEANPLEX_MODEL_PROCESS=1 \
     MALLOC_ARENA_MAX=2 \
-    LD_LIBRARY_PATH=/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib:/usr/local/lib/python3.12/site-packages/nvidia/cudnn/lib \
+    LD_LIBRARY_PATH=/usr/local/lib/python3.12/site-packages/nvidia/cublas/lib:/usr/local/lib/python3.12/site-packages/nvidia/cudnn/lib:/usr/local/lib/python3.12/site-packages/nvidia/cuda_runtime/lib:/usr/local/lib/python3.12/site-packages/nvidia/curand/lib:/usr/local/lib/python3.12/site-packages/nvidia/cufft/lib \
     PYTHONUNBUFFERED=1
 VOLUME /data
 # 7979: web UI. 32480: the front door (publish it as Plex's public port, 32400).

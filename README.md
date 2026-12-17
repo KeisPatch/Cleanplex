@@ -184,6 +184,11 @@ All configuration is done via the **web UI** at `http://your-server:7979/setting
 | Skip Event Retention | 90 days | How long skip history is kept before being pruned at startup |
 | Scan Window | 23:00–06:00 | Time window when background scanning runs; *Scan now* on a single title ignores it, *Scan now* on several titles, a show or a library waits for it |
 | Library Exclusions | none | Libraries that are not scanned or synced |
+| Check for new titles every | 300 s | Incremental library check (`library_poll_interval_s`, 60–3600): asks Plex only for titles added or changed since the last check (Settings → Schedule → Plex library checks) |
+| Full library pass at | 03:30 | Once a day from this time (`library_full_sync_time`) every library is read page by page and anything not yet known is queued, so the whole library gets scanned. Waits while someone is playing something and resumes where it stopped |
+| Titles per request | 100 | Page size of the full pass and of each check (`plex_page_size`, 10–100) |
+| Pause between requests | 1000 ms | Between pages (`plex_page_delay_ms`) |
+| Pause between cast requests | 250 ms | Between the cast sync's metadata requests of 40 titles each (`cast_chunk_delay_ms`) |
 | Hover Previews | on | Render a short silent loop of each active segment, played when you hover its thumbnail (~20–40 KB each, stored in `~/.cleanplex/hover`) |
 | Hover previews when idle | on | Also render hover previews as soon as the scan queue is empty and nothing is scanning, not only inside the window below; stops when a scan starts |
 | Hover Preview Window | 00:00–07:00 | When the hover preview job runs (Settings → Schedule). It renders one segment at a time, picks up segments it has not done yet, and removes files of deleted segments |
@@ -669,7 +674,7 @@ Titles can be marked as **ignored** to skip them during background scans:
 | `CLEANPLEX_MODEL_PROCESS` | `0` (`1` in the image) | `1` loads the detection models and Whisper only in child processes, one copy for all scan workers. If one runs out of memory, only that child dies: the scan is re-queued and the web UI, stream proxy and front door keep running |
 | `CLEANPLEX_MEMORY_LIMIT_MB` | `3300` | Memory guard: when the app and its child processes together use more than this, scanning pauses, the model processes stop and the log says so; scanning resumes after at least 5 minutes, once usage is under 80 % of the limit. Set it a little under the container's `--memory`. `0` turns the guard off |
 | `CLEANPLEX_MODEL_RECYCLE_MB` | `1500` | A model process still holding more than this after a title is replaced by a fresh one |
-| `CLEANPLEX_ORT_DEVICE` | `cpu` | `cuda` (or `auto`) runs NudeNet and SigLIP on the GPU, if onnxruntime-gpu is installed in place of onnxruntime (not in the image) |
+| `CLEANPLEX_ORT_DEVICE` | `cpu` | `cuda` (or `auto`) runs NudeNet and SigLIP on the GPU. The image (built with `CLEANPLEX_GPU=1`, the default) ships onnxruntime-gpu 1.23.2 and the CUDA 12 libraries; run the container with the NVIDIA runtime. The log says which provider each model loaded on |
 | `CLEANPLEX_ORT_GPU_MEM_MB` | `1024` | Most video memory one onnxruntime session may take, leaving the rest of the card to Plex's transcoder |
 | `HAYAA_WHISPER_DEVICE` | `auto` | `cpu`, `cuda` or `auto` for word timing. On a GPU whose CUDA libraries fail at run time, Whisper switches to the CPU by itself |
 | `HAYAA_WHISPER_THREADS` | `4` | CPU threads one Whisper transcription may use |

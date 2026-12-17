@@ -106,6 +106,14 @@ async def _amain() -> None:
         logger.info("Pruned %d skip event(s) past the retention window", pruned)
 
     logger.info("Cleanplex starting — data dir: %s%s", DATA_DIR, f" (niceness {nice})" if nice else "")
+    # Which detection device to expect; each model's session logs what it really loaded on.
+    try:
+        import onnxruntime as ort
+
+        logger.info("onnxruntime %s: providers %s, CLEANPLEX_ORT_DEVICE=%s", ort.__version__,
+                    ort.get_available_providers(), os.environ.get("CLEANPLEX_ORT_DEVICE", "cpu"))
+    except Exception as exc:
+        logger.warning("onnxruntime is not available: %s", exc)
 
     # One-time backfill: titles scanned before the language step ran after each video scan.
     # Only queues them; the subtitle worker runs alongside everything else.

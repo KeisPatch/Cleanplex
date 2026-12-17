@@ -88,13 +88,34 @@ def new_session(model_path: str):
 
     wanted = providers()
     try:
-        return ort.InferenceSession(model_path, sess_options=session_options(), providers=wanted)
+        session = ort.InferenceSession(model_path, sess_options=session_options(), providers=wanted)
     except Exception as exc:
         if len(wanted) == 1:
             raise
         # A visible GPU whose CUDA or cuDNN libraries are missing: the CPU still works.
         logger.warning("onnxruntime could not use the GPU (%s); this session runs on the CPU", exc)
-        return ort.InferenceSession(model_path, sess_options=session_options(), providers=["CPUExecutionProvider"])
+        session = ort.InferenceSession(model_path, sess_options=session_options(), providers=["CPUExecutionProvider"])
+    _log_loaded(model_path, session)
+    return session
+
+
+_loaded_logged: set[str] = set()
+
+
+def _log_loaded(model_path: str, session) -> None:
+    """Log once per model and process which provider the session really runs on.
+
+    providers() logs what was asked for; onnxruntime can still drop CUDA (no device, a library it
+    cannot load), and then only get_providers() tells.
+    """
+    try:
+        active = session.get_providers()[0]
+    except Exception:
+        return
+    name = os.path.basename(model_path)
+    if name not in _loaded_logged:
+        _loaded_logged.add(name)
+        logger.info("onnxruntime loaded %s on %s", name, active)
 
 
 def lower_process_priority() -> int:

@@ -549,6 +549,12 @@ DEFAULT_SETTINGS = {
     "enforcement_exempt_products": "",
     "hover_window_start": "00:00",
     "hover_window_end": "07:00",
+    # Library sync (library_sync.py): incremental poll interval, the daily full pass, and pacing.
+    "library_poll_interval_s": "300",
+    "library_full_sync_time": "03:30",
+    "plex_page_size": "100",
+    "plex_page_delay_ms": "1000",
+    "cast_chunk_delay_ms": "250",
     "log_level": "INFO",
     "excluded_library_ids": "[]",
     "scan_ratings": "[]",  # empty = scan all ratings

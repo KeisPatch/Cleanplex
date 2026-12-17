@@ -17,7 +17,7 @@ import cleanplex.hayaa as hayaa
 import cleanplex.hayaa_sync as hs
 import cleanplex.scanner as scanner
 from cleanplex import database as db
-from cleanplex import filter_engine, stream_proxy, watcher
+from cleanplex import filter_engine, library_sync, stream_proxy, watcher
 from cleanplex.config import Config
 from cleanplex.plex_client import ActiveSession, PlexClient
 
@@ -238,19 +238,8 @@ async def test_library_watcher_adds_second_version_and_removes_one_without_losin
 
     # First pass: 1080p only
     item1 = _make_item([("m1080", str(f_1080), 101)])
-    client = MagicMock()
-    client.get_library_sections = AsyncMock(return_value=[SimpleNamespace(section_id="1")])
-    client.get_library_items = AsyncMock(return_value=[item1])
-    cfg = SimpleNamespace(is_configured=lambda: True)
-
-    async def stop(_):
-        raise asyncio.CancelledError
-
-    import asyncio
-    with patch.object(watcher, "enqueue_versions", new=AsyncMock()) as enq, \
-         patch.object(watcher.asyncio, "sleep", stop), \
-         pytest.raises(asyncio.CancelledError):
-        await watcher.library_watcher_loop(AsyncMock(return_value=cfg), lambda: client)
+    with patch.object(library_sync, "enqueue_versions", new=AsyncMock()) as enq:
+        await library_sync.process_items([item1], set())
 
     (v1080,) = await db.get_title_versions("g1")
     assert enq.await_args_list[0].args[0] == [v1080["id"]]
@@ -261,11 +250,8 @@ async def test_library_watcher_adds_second_version_and_removes_one_without_losin
 
     # Second pass: user adds 4K version to Plex
     item2 = _make_item([("m1080", str(f_1080), 101), ("m4k", str(f_4k), 102)])
-    client.get_library_items = AsyncMock(return_value=[item2])
-    with patch.object(watcher, "enqueue_versions", new=AsyncMock()) as enq2, \
-         patch.object(watcher.asyncio, "sleep", stop), \
-         pytest.raises(asyncio.CancelledError):
-        await watcher.library_watcher_loop(AsyncMock(return_value=cfg), lambda: client)
+    with patch.object(library_sync, "enqueue_versions", new=AsyncMock()) as enq2:
+        await library_sync.process_items([item2], set())
 
     versions = await db.get_title_versions("g1")
     assert len(versions) == 2
@@ -285,11 +271,8 @@ async def test_library_watcher_adds_second_version_and_removes_one_without_losin
 
     # Third pass: 1080p deleted from Plex, only 4K kept
     item3 = _make_item([("m4k", str(f_4k), 102)])
-    client.get_library_items = AsyncMock(return_value=[item3])
-    with patch.object(watcher, "enqueue_versions", new=AsyncMock()), \
-         patch.object(watcher.asyncio, "sleep", stop), \
-         pytest.raises(asyncio.CancelledError):
-        await watcher.library_watcher_loop(AsyncMock(return_value=cfg), lambda: client)
+    with patch.object(library_sync, "enqueue_versions", new=AsyncMock()):
+        await library_sync.process_items([item3], set())
 
     live_versions = await db.get_title_versions("g1")
     assert [v["id"] for v in live_versions] == [v4k["id"]]

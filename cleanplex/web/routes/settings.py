@@ -19,6 +19,14 @@ router = APIRouter(prefix="/api/settings", tags=["settings"])
 
 DETECTOR_LABELS = list(_DETECTOR_LABELS)
 
+# Allowed ranges of the library sync pacing settings (SettingsPayload._valid_int_range).
+_INT_RANGES = {
+    "library_poll_interval_s": (60, 3600),
+    "plex_page_size": (10, 100),       # Plex is never asked for more than 100 items at once
+    "plex_page_delay_ms": (0, 60000),
+    "cast_chunk_delay_ms": (0, 5000),
+}
+
 
 class SettingsPayload(BaseModel):
     plex_url: str | None = None
@@ -64,6 +72,24 @@ class SettingsPayload(BaseModel):
     hover_window_start: str | None = Field(None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     hover_window_end: str | None = Field(None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     plex_summary_enabled: Literal["0", "1"] | None = None
+    # Library sync pacing (library_sync.py); ranges checked in _valid_int_range.
+    library_poll_interval_s: str | None = None
+    library_full_sync_time: str | None = Field(None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    plex_page_size: str | None = None
+    plex_page_delay_ms: str | None = None
+    cast_chunk_delay_ms: str | None = None
+
+
+    @field_validator("library_poll_interval_s", "plex_page_size", "plex_page_delay_ms", "cast_chunk_delay_ms")
+    @classmethod
+    def _valid_int_range(cls, value: str | None, info) -> str | None:
+        """Reject a non-integer or out-of-range pacing value."""
+        if value is None:
+            return value
+        lo, hi = _INT_RANGES[info.field_name]
+        if not value.isdigit() or not lo <= int(value) <= hi:
+            raise ValueError(f"must be a whole number from {lo} to {hi}")
+        return value
 
 
     @field_validator("label_thresholds", "siglip_label_thresholds")

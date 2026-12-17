@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 from collections import deque
 from datetime import datetime
@@ -12,8 +11,8 @@ from .logger import get_logger
 from . import database as db
 from . import events
 from . import filter_engine
-from . import importers
-from .scanner import enqueue_many, enqueue_versions, rating_allowed, scanner_loop
+from . import library_sync
+from .scanner import scanner_loop
 
 logger = get_logger(__name__)
 
@@ -24,8 +23,6 @@ skip_events: deque[dict] = deque(maxlen=50)
 # Floor for adaptive polling, so a session sitting right before a segment cannot
 # drive the poll rate high enough to hammer the Plex API.
 MIN_POLL_INTERVAL_S = 1.0
-# Every pass lists the whole Plex library, which almost never changes; 5 min is quick enough for new items (#162).
-LIBRARY_POLL_INTERVAL_S = 300
 _last_sessions_signature: tuple = ()
 
 
@@ -198,73 +195,17 @@ async def _next_poll_delay(sessions, config) -> float:
     return max(MIN_POLL_INTERVAL_S, delay)
 
 
-async def _import_sidecar(item, version_id: int | None = None, file_path: str | None = None) -> bool:
-    """Import a skip file sitting next to the media, if there is one.
-
-    Returns True when segments were imported, meaning the version needs no ML scan.
-    File I/O is small (a few KB of text) and runs once per newly discovered version,
-    so it is read inline rather than through a thread.
-    """
-    try:
-        sidecar = importers.find_sidecar(file_path or item.file_path)
-        if sidecar is None:
-            return False
-
-        segments, source = importers.parse_file(sidecar)
-        count = await db.insert_segments_bulk(
-            item.plex_guid, item.title, segments, source, version_id=version_id
-        )
-        events.publish("segments_changed", guid=item.plex_guid)
-        await db.update_scan_job_status(item.plex_guid, "completed", progress=100, version_id=version_id)
-        logger.info(
-            "Imported %d segment(s) for '%s' from %s — skipping ML scan",
-            count, item.title, sidecar.name,
-        )
-        return count > 0
-    except Exception as exc:
-        # A malformed sidecar must not stop the title being scanned normally.
-        logger.warning("Could not import sidecar for '%s': %s", item.title, exc)
-        return False
-
-
-def _item_versions_payload(item) -> list[dict]:
-    """Build version dicts from a Plex MediaItem (supporting multi-version items and simple fakes)."""
-    versions = getattr(item, "versions", None)
-    if versions:
-        return [
-            {
-                "plex_media_id": str(v.plex_media_id),
-                "media_index": idx,
-                "resolution": v.resolution or "",
-                "file_path": v.file_path,
-                "part_files": json.dumps(v.part_files or [v.file_path]),
-                "part_ids": json.dumps(v.part_ids or []),
-                "file_size": int(v.file_size or 0),
-                "duration_ms": int(v.duration_ms or 0),
-            }
-            for idx, v in enumerate(versions)
-            if v.file_path
-        ]
-    return [
-        {
-            "plex_media_id": "",
-            "media_index": 0,
-            "resolution": "",
-            "file_path": item.file_path,
-            "part_files": json.dumps(getattr(item, "part_files", None) or [item.file_path]),
-            "part_ids": json.dumps(getattr(item, "part_ids", None) or []),
-            "file_size": 0,
-            "duration_ms": int(getattr(item, "duration_ms", 0) or 0),
-        }
-    ]
+# Kept under their old names for callers and tests; the logic lives in library_sync.
+_import_sidecar = library_sync.import_sidecar
+_item_versions_payload = library_sync.item_versions_payload
 
 
 async def library_watcher_loop(get_config_fn, get_client_fn) -> None:
-    """Periodically check for new Plex library items/versions and enqueue unscanned ones."""
+    """Every library_poll_interval_s: today's paced full pass when it is due, else an incremental pass."""
     first_run = True
     while True:
         if not first_run:
-            await asyncio.sleep(LIBRARY_POLL_INTERVAL_S)
+            await asyncio.sleep(await library_sync.poll_interval_s())
         first_run = False
 
         config = await get_config_fn()
@@ -273,94 +214,15 @@ async def library_watcher_loop(get_config_fn, get_client_fn) -> None:
 
         try:
             client = get_client_fn()
-            sections = await client.get_library_sections()
-            excluded = set(json.loads(await db.get_setting("excluded_library_ids", "[]")))
-            scan_ratings = set(json.loads(await db.get_setting("scan_ratings", "[]")))
 
-            for section in sections:
-                if section.section_id in excluded:
-                    continue
-                items = await client.get_library_items(section.section_id)
-                candidates = [
-                    i for i in items
-                    if i.file_path and rating_allowed(i.content_rating, scan_ratings)
-                ]
-                # One chunked query for the whole section instead of one per item (#162).
-                known = await db.get_scan_jobs_by_guids([i.plex_guid for i in candidates])
-                fresh = [i for i in candidates if i.plex_guid not in known]
-                await db.upsert_scan_jobs_batch([
-                    {
-                        "plex_guid": i.plex_guid, "title": i.title, "file_path": i.file_path,
-                        "rating_key": i.rating_key, "library_id": i.library_id,
-                        "library_title": i.library_title, "content_rating": i.content_rating,
-                        "media_type": i.media_type, "year": i.year, "show_guid": i.show_guid,
-                        "part_files": json.dumps(i.part_files), "duration_ms": i.duration_ms,
-                        "versions": _item_versions_payload(i),
-                    }
-                    for i in fresh
-                ])
-                existing_items = [i for i in candidates if i.plex_guid in known]
-                sync_res = await db.sync_title_versions_batch([
-                    {
-                        "plex_guid": i.plex_guid,
-                        "rating_key": i.rating_key,
-                        "title": i.title,
-                        "versions": _item_versions_payload(i),
-                    }
-                    for i in existing_items
-                ])
-                # Map direct-play part ids -> (rating_key, version_id) across every version (#184, #233).
-                versions_map = await db.get_title_versions_for_guids([i.plex_guid for i in items if i.file_path])
-                part_pairs: list[tuple[int, str, int]] = []
-                for it in items:
-                    if not it.file_path:
-                        continue
-                    vlist = versions_map.get(it.plex_guid, [])
-                    by_mid = {v["plex_media_id"]: v["id"] for v in vlist if v["plex_media_id"]}
-                    by_path = {v["file_path"]: v["id"] for v in vlist if v["file_path"]}
-                    fallback_vid = vlist[0]["id"] if vlist else 0
-                    for ver in getattr(it, "versions", []) or []:
-                        vid = by_mid.get(str(ver.plex_media_id)) or by_path.get(ver.file_path) or fallback_vid
-                        for pid in ver.part_ids:
-                            part_pairs.append((pid, it.rating_key, vid))
-                    if not getattr(it, "versions", None):
-                        for pid in it.part_ids:
-                            part_pairs.append((pid, it.rating_key, fallback_vid))
-                await db.replace_title_parts(part_pairs)
+            async def playing() -> bool:
+                return bool(await client.get_active_sessions())
 
-                fresh_by_guid = {i.plex_guid: i for i in fresh}
-                existing_by_guid = {i.plex_guid: i for i in existing_items}
-                to_queue_vids: list[int] = []
-                to_queue_guids: list[str] = []
-
-                for item in fresh:
-                    vlist = versions_map.get(item.plex_guid, [])
-                    if vlist:
-                        for v in vlist:
-                            if await _import_sidecar(item, version_id=v["id"], file_path=v["file_path"]):
-                                continue
-                            to_queue_vids.append(v["id"])
-                            logger.info("New version queued for scan: %s (%s)", item.title, v.get("resolution") or v["file_path"])
-                    else:
-                        if await _import_sidecar(item):
-                            continue
-                        to_queue_guids.append(item.plex_guid)
-                        logger.info("New item queued for scan: %s", item.title)
-
-                for nv in sync_res.get("inserted", []):
-                    parent = existing_by_guid.get(nv["plex_guid"]) or fresh_by_guid.get(nv["plex_guid"])
-                    if parent is None:
-                        continue
-                    if await _import_sidecar(parent, version_id=nv["id"], file_path=nv["file_path"]):
-                        continue
-                    to_queue_vids.append(nv["id"])
-                    logger.info("Added version queued for scan: %s (%s)", parent.title, nv.get("resolution") or nv["file_path"])
-
-                if to_queue_vids:
-                    await enqueue_versions(to_queue_vids)
-                if to_queue_guids:
-                    await enqueue_many(to_queue_guids)
-
+            # The incremental pass runs first even on a full-pass day, so new titles never wait
+            # behind a full pass that is paused for playback.
+            await library_sync.incremental_pass(client)
+            if await library_sync.full_sync_due() and not await playing():
+                await library_sync.full_pass(client, sessions_active=playing)
         except Exception as exc:
             logger.warning("Library watcher error: %s", exc)
 
