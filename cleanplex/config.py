@@ -37,6 +37,8 @@ class Config:
     segment_min_hits: int = 1
     # Re-sample each flagged window this finely for its thumbnail and bounds; 0 turns it off (#133).
     refine_step_ms: int = 500
+    # Around every hit, search this far each way at refine_step_ms for the rest of the scene.
+    refine_context_ms: int = 15000
     # SigLIP fallback for frames NudeNet did not flag (siglip_detector.py).
     siglip_enabled: bool = False
     siglip_threshold: float = 0.3
@@ -126,6 +128,7 @@ class Config:
             segment_gap_ms=int(s.get("segment_gap_ms", "12000")),
             segment_min_hits=int(s.get("segment_min_hits", "1")),
             refine_step_ms=max(0, int(s.get("refine_step_ms", "500"))),
+            refine_context_ms=max(0, int(s.get("refine_context_ms", "15000"))),
             siglip_enabled=s.get("siglip_enabled", "0") == "1",
             siglip_threshold=float(s.get("siglip_threshold", "0.3")),
             siglip_min_hits=max(1, int(s.get("siglip_min_hits", "2"))),

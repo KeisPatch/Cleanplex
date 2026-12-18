@@ -16,7 +16,7 @@ logger = get_logger(__name__)
 
 # A window is sampled at refine_step_ms but never into more frames than this, so a long
 # segment costs a bounded amount: 120 frames is about 2 s of NudeNet at 320 px.
-REFINE_MAX_FRAMES = 120
+REFINE_MAX_FRAMES = 150
 
 # (at_ms, is_nude, score, labels, jpeg): a frame at an absolute film time that scored a hit.
 Hit = tuple[int, bool, float, list[str], bytes]
@@ -40,8 +40,14 @@ async def dense_hits(
     judge: Judge,
     extract: Extract,
     label: str = "",
+    context_ms: int = 0,
 ) -> list[Hit]:
-    """Re-sample [start_ms - one coarse step, last_ms + one coarse step] and return the hits.
+    """Re-sample [start_ms - reach, last_ms + reach] and return the hits, where reach is one
+    coarse step or *context_ms*, whichever is larger.
+
+    *context_ms* is the scene search: one hit means the frames around it are looked at too, every
+    refine step, so a scene's start and end are found even when the coarse samples missed them
+    (High Life, 2026-12-18: a breast at 1:12:15 caught only from 1:12:20).
 
     start_ms and last_ms are the first and last flagged times, absolute in the film;
     part_offset_ms is where *part_file* begins in it and part_end_ms where it ends. A hit at
@@ -67,8 +73,9 @@ async def dense_hits(
             logger.warning("Re-sampling %d-%dms of '%s' failed, keeping what was found: %s", lo_ms, hi_ms, label, exc)
         return found
 
-    lo = max(part_offset_ms, start_ms - coarse_step_ms)
-    hi = min(part_end_ms, last_ms + coarse_step_ms)
+    reach = max(coarse_step_ms, context_ms)
+    lo = max(part_offset_ms, start_ms - reach)
+    hi = min(part_end_ms, last_ms + reach)
     dstep = max(refine_step_ms, -(-(hi - lo) // REFINE_MAX_FRAMES))
     hits = await scan(lo, hi, dstep)
     chunk = max(2 * coarse_step_ms, 4 * dstep)

@@ -1067,6 +1067,7 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
         part_duration_now = 0
         hardware = bool(getattr(config, "hw_decode", True))
         refine_step_ms = max(0, int(getattr(config, "refine_step_ms", 500)))
+        refine_context_ms = max(0, int(getattr(config, "refine_context_ms", 15000)))
 
         _judge = make_judge(config, nudenet_model, nudenet_model_path, siglip_on, credits_start_ms)
 
@@ -1101,7 +1102,7 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
                 part_file=part_file_now, part_offset_ms=part_offset_now, part_end_ms=part_end,
                 start_ms=cluster_start_ms, last_ms=cluster_prev_ms, coarse_step_ms=step_ms, gap_ms=gap_ms,
                 refine_step_ms=refine_step_ms, frame_size=frame_size, hardware=hardware,
-                judge=judge, extract=extract_frames_window, label=title,
+                judge=judge, extract=extract_frames_window, label=title, context_ms=refine_context_ms,
             )
 
             if source == "siglip":

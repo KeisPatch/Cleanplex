@@ -62,9 +62,9 @@ class Film:
         return classify
 
 
-async def _scan(film, tmp_path, *, refine_ms=500, parts=1, **cfg):
+async def _scan(film, tmp_path, *, refine_ms=500, parts=1, context_ms=0, **cfg):
     config = replace(Config(), scan_step_ms=STEP, segment_gap_ms=GAP, segment_min_hits=1, siglip_enabled=False,
-                     confidence_threshold=0.7, refine_step_ms=refine_ms, **cfg)
+                     confidence_threshold=0.7, refine_step_ms=refine_ms, refine_context_ms=context_ms, **cfg)
     thumbs = scanner.Path(db.get_db_path()).parent / "thumbs"
     with patch.object(scanner, "extract_frames_batch", film.batch), \
          patch.object(scanner, "extract_frames_window", film.window), \
@@ -204,7 +204,7 @@ async def test_second_part_window_is_asked_in_part_time_and_stored_in_film_time(
         score = 0.9 if state["part"] == 1 and _t(jpeg) == 10_000 else 0.1
         return (score >= threshold, score, ["FEMALE_BREAST_EXPOSED"] if score >= threshold else [])
 
-    config = replace(Config(), scan_step_ms=STEP, segment_gap_ms=GAP, segment_min_hits=1, siglip_enabled=False,
+    config = replace(Config(), scan_step_ms=STEP, segment_gap_ms=GAP, segment_min_hits=1, siglip_enabled=False, refine_context_ms=0,
                      confidence_threshold=0.7, refine_step_ms=500)
     with patch.object(scanner, "extract_frames_batch", batch), \
          patch.object(scanner, "extract_frames_window", window), \
@@ -224,7 +224,7 @@ async def test_second_part_window_is_asked_in_part_time_and_stored_in_film_time(
 # ── SigLIP clusters ───────────────────────────────────────────────────────────────
 
 async def _scan_siglip(film, siglip_score_at, *, nudenet=None, min_hits=1):
-    config = replace(Config(), scan_step_ms=STEP, segment_gap_ms=GAP, segment_min_hits=min_hits, confidence_threshold=0.7,
+    config = replace(Config(), scan_step_ms=STEP, segment_gap_ms=GAP, segment_min_hits=min_hits, confidence_threshold=0.7, refine_context_ms=0,
                      refine_step_ms=500, siglip_enabled=True, siglip_threshold=0.5, siglip_min_hits=2)
 
     def siglip(jpeg, labels):
@@ -295,3 +295,27 @@ async def test_dense_nudenet_hits_are_ignored_when_they_cannot_promote_the_clust
     assert segs[0]["source"] == "siglip"
     assert segs[0]["confidence"] <= 1.0
     assert segs[0]["thumbnail_ms"] in (10_000, 12_000)
+
+
+async def test_a_hit_searches_the_scene_around_it_and_finds_its_real_start(tmp_path):
+    # High Life (2026-12-18): the coarse samples hit only from 1:12:20; the scene began at 1:12:15.
+    await _job(tmp_path)
+    # Shots of the scene between the coarse samples, a quiet stretch, then the one sample that hits.
+    film = Film(lambda t: 0.8 if (13_000 <= t <= 14_500 and t % STEP) or t == 24_000 else 0.1, length_ms=90_000)
+
+    near, _ = await _scan(film, tmp_path)                     # old window: one step each way
+    await _job(tmp_path)
+    wide, _ = await _scan(film, tmp_path, context_ms=15_000)
+
+    assert near[0]["start_ms"] >= 22_000 and wide[0]["start_ms"] == 13_000
+    assert any(start <= 24_000 - 15_000 for _, start, _, _ in film.windows)   # searched 15 s back
+
+
+async def test_the_scene_search_is_bounded_by_the_file(tmp_path):
+    await _job(tmp_path)
+    film = Film(_scores({4_000: 0.9}), length_ms=20_000)
+
+    await _scan(film, tmp_path, context_ms=15_000)
+
+    assert all(start >= 0 and start + length <= 20_000 + 15_000 for _, start, length, _ in film.windows)
+    assert min(start for _, start, _, _ in film.windows) == 0

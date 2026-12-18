@@ -62,6 +62,8 @@ class SettingsPayload(BaseModel):
     verifier_loss_pct: Literal["0", "5", "10", "20"] | None = None
     # 0 (off) or 100-5000 ms; finer is slower on every flagged segment.
     refine_step_ms: str | None = Field(None, pattern=r"^(0|[1-9]\d{2}|[1-4]\d{3}|5000)$")
+    # 0 to 60000 ms searched each way around a hit (default 15000).
+    refine_context_ms: str | None = Field(None, pattern=r"^(0|[1-9]\d{0,3}|[1-5]\d{4}|60000)$")
     inference_threads: str | None = Field(None, pattern=r"^([0-9]|[1-5][0-9]|6[0-4])$")
     # JSON {LABEL: 0..1}; a label left out inherits the global threshold.
     label_thresholds: str | None = None

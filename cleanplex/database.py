@@ -513,6 +513,7 @@ DEFAULT_SETTINGS = {
     "segment_min_hits": "1",
     # Dense re-sample of each flagged window for thumbnail and bounds, in ms; 0 = off.
     "refine_step_ms": "500",
+    "refine_context_ms": "15000",
     # SigLIP fallback: off by default because enabling it downloads ~815 MB of
     # model weights on the next scan. Its threshold is a softmax share, not a
     # NudeNet confidence, so it is tuned separately from confidence_threshold.
