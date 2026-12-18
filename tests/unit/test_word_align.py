@@ -114,8 +114,8 @@ async def test_a_line_no_tier_places_is_left_for_review(monkeypatch):
 
     assert await word_align.align_version(
         {"plex_guid": "g", "version_id": vid, "title": "Die Hard", "file_path": "/m/dh.mkv"}) == (0, 1)
-    # Without a GPU the heavy tier is skipped.
-    assert models == [t.model for t in word_align.TIERS if not t.gpu_only]
+    # Without a GPU the heavy tier is skipped; each tier runs with the cue as prompt, then without.
+    assert models == [t.model for t in word_align.TIERS if not t.gpu_only] * 2
     review = await db.get_unresolved_lines()
     assert len(review) == 1 and review[0]["cue_text"] == "Yippee ki-yay, motherfucker."
 
@@ -362,3 +362,52 @@ async def test_not_spoken_never_overwrites_a_word_placed_by_hand():
     await db.place_segment_manually(line["id"], 2_050_000, 2_050_800)
     assert await db.mark_segment_not_spoken(line["id"]) is False
     assert (await db.get_segments_for_version(vid))[0]["precision"] == "manual"
+
+
+@pytest.mark.usefixtures("setup_db")
+async def test_a_swear_whisper_skips_because_of_the_prompt_is_found_without_it(monkeypatch):
+    # The Iron Claw (2026-12-18): with "And stay out, you son of a bitch!" as the prompt Whisper
+    # transcribed only the rest of the sentence, and the line was wrongly settled as not spoken.
+    vid = await _seed_line()
+
+    async def fake_audio(path):
+        return {"pos": 0, "centre": True}
+
+    async def fake_read(*args, **kwargs):
+        return np.zeros(10, dtype=np.float32)
+
+    def prompted_skips(model, samples, prompt, offset_ms):
+        tail = (("Or", 2_051_000, 2_051_200), ("I'll", 2_051_200, 2_051_400), ("come", 2_051_400, 2_051_600),
+                ("out", 2_051_600, 2_051_800), ("of", 2_051_800, 2_051_900), ("retirement!", 2_051_900, 2_052_500))
+        if prompt:
+            return _words(*tail)
+        return _words(("Yippee", 2_049_400, 2_049_700), ("ki-yay,", 2_049_700, 2_050_100),
+                      ("motherfucker.", 2_050_200, 2_050_900), *tail)
+
+    monkeypatch.setattr(word_align, "choose_audio", fake_audio)
+    monkeypatch.setattr(word_align, "read_audio", fake_read)
+    monkeypatch.setattr(word_align, "transcribe", prompted_skips)
+    monkeypatch.setattr(word_align, "on_gpu", lambda: False)
+
+    assert await word_align.align_version(
+        {"plex_guid": "g", "version_id": vid, "title": "Die Hard", "file_path": "/m/dh.mkv"}) == (1, 0)
+    segs = await db.get_segments_for_version(vid)
+    assert [(s["precision"], s["labels"]) for s in segs] == [("word", "motherfucker")]
+
+
+def test_prompted_transcripts_alone_never_settle_a_line_as_not_spoken():
+    seg = {"start_ms": 10_000, "end_ms": 12_000, "cue_text": "And stay out, you son of a bitch!"}
+    heard = (_words(("Or", 10_200, 10_400), ("I'll", 10_400, 10_600), ("come", 10_600, 10_800),
+                    ("out", 10_800, 11_000), ("of", 11_000, 11_100), ("retirement!", 11_100, 11_900)), [])
+    assert word_align.settle(seg, [heard, heard, heard], ["bitch"], unprompted=[]).kind == "unresolved"
+    assert word_align.settle(seg, [heard, heard], ["bitch"], unprompted=[heard, heard]).kind == "not_spoken"
+
+
+@pytest.mark.usefixtures("setup_db")
+async def test_a_not_spoken_line_can_be_sent_back_by_id_but_not_by_retry_all():
+    vid = await _seed_line()
+    seg = (await db.get_segments_for_version(vid))[0]
+    assert await db.mark_segment_not_spoken(seg["id"])
+    assert await db.retry_unresolved_lines() == 0
+    assert await db.retry_unresolved_lines([seg["id"]]) == 1
+    assert (await db.get_segments_for_version(vid))[0]["precision"] == "line"

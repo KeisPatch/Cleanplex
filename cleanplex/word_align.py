@@ -338,13 +338,19 @@ def heard_line(words: list[dict], segment: dict) -> bool:
     return near >= 2 and near >= HEARD_SHARE * max(cue_words, 1)
 
 
-def settle(segment: dict, attempts: list[tuple[list[dict], list[tuple[int, int, str]]]], expected: list[str]) -> Placement:
+def settle(segment: dict, attempts: list[tuple[list[dict], list[tuple[int, int, str]]]], expected: list[str],
+           unprompted: list[tuple[list[dict], list[tuple[int, int, str]]]] | None = None) -> Placement:
     """Decide a line from every tier's (words, found) once none found all *expected* words.
 
     The audio wins over the subtitle: listed words a tier heard near the cue are muted (the tier
     that heard the most), and a line every tier heard clearly without any listed word is not
-    spoken. Anything less sure stays unresolved, for the review list.
+    spoken. Only *unprompted* transcripts (no cue text as Whisper's prompt) may decide "not spoken":
+    Whisper treats a prompt as already said and can leave its words out (Iron Claw, 2026-12-18:
+    "And stay out, you son of a bitch!" as the prompt gave only "Or I'll come out of retirement!").
+    Anything less sure stays unresolved, for the review list.
     """
+    if unprompted is None:
+        unprompted = attempts
     best: list[tuple[int, int, str]] = []
     for words, found in attempts:
         near = _near_cue(words, segment)
@@ -355,7 +361,7 @@ def settle(segment: dict, attempts: list[tuple[list[dict], list[tuple[int, int, 
             best = kept
     if best:
         return Placement("words", tuple(best))
-    heard = sum(1 for words, _found in attempts if heard_line(words, segment))
+    heard = sum(1 for words, _found in unprompted if heard_line(words, segment))
     if heard >= NOT_SPOKEN_TIERS:
         return Placement("not_spoken")
     return Placement("unresolved")
@@ -367,26 +373,35 @@ async def place_line(file_path: str, audio: dict, segment: dict, pattern: re.Pat
     if not expected:
         return Placement("unresolved")
     attempts: list[tuple[list[dict], list[tuple[int, int, str]]]] = []
-    for tier in TIERS:
-        if tier.centre and not audio.get("centre") and tier is not TIERS[0]:
-            continue  # the same as an earlier whole-mix attempt
-        start = max(0, int(segment["start_ms"]) - tier.margin_ms)
-        end = int(segment["end_ms"]) + tier.margin_ms
-        try:
-            samples = await read_audio(file_path, audio, start, end, tier.centre)
-            words = await _run_tier(tier, samples, segment.get("cue_text") or "", start)
-        except ml_process.ModelProcessDied:
-            raise  # not this line's fault (memory guard or an OOM kill): retried on the next drain
-        except Exception as exc:
-            logger.warning("Word timing failed for line at %d ms (%s): %s", segment["start_ms"], tier.model, exc)
-            continue
-        if words is None:
-            continue  # a GPU-only tier where Whisper has no GPU
-        found = find_words(words, pattern, expected)
-        if len(found) >= len(expected):
-            return Placement("words", tuple(found))
-        attempts.append((words, found))
-    return settle(segment, attempts, expected)
+    unprompted: list[tuple[list[dict], list[tuple[int, int, str]]]] = []
+    cue = segment.get("cue_text") or ""
+    samples_by_tier: dict[int, object] = {}
+    # First with the cue as Whisper's prompt (it steers spelling of names and slang), then without:
+    # a prompt can make Whisper skip the very words it holds (see settle).
+    for prompt in dict.fromkeys((cue, "")):
+        for i, tier in enumerate(TIERS):
+            if tier.centre and not audio.get("centre") and tier is not TIERS[0]:
+                continue  # the same as an earlier whole-mix attempt
+            start = max(0, int(segment["start_ms"]) - tier.margin_ms)
+            end = int(segment["end_ms"]) + tier.margin_ms
+            try:
+                if i not in samples_by_tier:
+                    samples_by_tier[i] = await read_audio(file_path, audio, start, end, tier.centre)
+                words = await _run_tier(tier, samples_by_tier[i], prompt, start)
+            except ml_process.ModelProcessDied:
+                raise  # not this line's fault (memory guard or an OOM kill): retried on the next drain
+            except Exception as exc:
+                logger.warning("Word timing failed for line at %d ms (%s): %s", segment["start_ms"], tier.model, exc)
+                continue
+            if words is None:
+                continue  # a GPU-only tier where Whisper has no GPU
+            found = find_words(words, pattern, expected)
+            if len(found) >= len(expected):
+                return Placement("words", tuple(found))
+            attempts.append((words, found))
+            if not prompt:
+                unprompted.append((words, found))
+    return settle(segment, attempts, expected, unprompted)
 
 
 async def align_version(version: dict) -> tuple[int, int]:

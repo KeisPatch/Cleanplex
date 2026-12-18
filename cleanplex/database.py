@@ -2276,12 +2276,16 @@ async def mark_version_lines_unresolved(version_id: int) -> int:
 
 
 async def retry_unresolved_lines(segment_ids: list[int] | None = None) -> int:
-    """Put unresolved segments (all, or the given ids) back as 'line' for word timing; return how many."""
+    """Put unresolved segments (all, or the given ids) back as 'line' for word timing; return how many.
+
+    Given ids may also be 'not_spoken' lines, so a wrong settle can be re-checked; "all" retries only
+    unresolved ones.
+    """
     async with get_connection() as conn:
         if segment_ids:
             cur = await conn.execute(
-                f"UPDATE segments SET precision=? WHERE precision=? AND id IN ({','.join('?' * len(segment_ids))})",
-                (PRECISION_LINE, PRECISION_UNRESOLVED, *segment_ids),
+                f"UPDATE segments SET precision=? WHERE precision IN (?, ?) AND id IN ({','.join('?' * len(segment_ids))})",
+                (PRECISION_LINE, PRECISION_UNRESOLVED, PRECISION_NOT_SPOKEN, *segment_ids),
             )
         else:
             cur = await conn.execute(
