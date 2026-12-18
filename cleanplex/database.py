@@ -2275,6 +2275,29 @@ async def mark_version_lines_unresolved(version_id: int) -> int:
         return cur.rowcount
 
 
+async def count_version_settled(version_id: int) -> tuple[int, int]:
+    """Return (word segments, not_spoken lines) of a version's subtitle language hits."""
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(
+            "SELECT SUM(precision=?), SUM(precision=?) FROM segments WHERE version_id=? AND category='language'"
+            " AND source='subtitles'",
+            (PRECISION_WORD, PRECISION_NOT_SPOKEN, version_id),
+        )
+    words, not_spoken = rows[0] if rows else (0, 0)
+    return int(words or 0), int(not_spoken or 0)
+
+
+async def unsettle_not_spoken(version_id: int) -> int:
+    """Move every 'not_spoken' line of a version back to 'unresolved'; return how many."""
+    async with get_connection() as conn:
+        cur = await conn.execute(
+            "UPDATE segments SET precision=? WHERE version_id=? AND precision=?",
+            (PRECISION_UNRESOLVED, version_id, PRECISION_NOT_SPOKEN),
+        )
+        await conn.commit()
+        return cur.rowcount
+
+
 async def retry_unresolved_lines(segment_ids: list[int] | None = None) -> int:
     """Put unresolved segments (all, or the given ids) back as 'line' for word timing; return how many.
 

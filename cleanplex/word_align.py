@@ -311,6 +311,12 @@ CUE_SLACK_MS = 1000
 HEARD_SHARE = 0.5
 # Tiers that must hear the line with no listed word before it is settled as not spoken.
 NOT_SPOKEN_TIERS = 2
+# "Not spoken" must stay rare within a title. When a version's not-spoken lines pass this share of
+# the words it did place (or it placed fewer than NOT_SPOKEN_MIN_WORDS), its subtitles are more
+# likely out of sync with the file than loosely translated (Top Gun, 2026-12-18: 51 lines not
+# spoken against 32 words placed), and those lines go back to unresolved.
+NOT_SPOKEN_MAX_SHARE = 0.5
+NOT_SPOKEN_MIN_WORDS = 3
 
 
 @dataclass(frozen=True)
@@ -434,6 +440,13 @@ async def align_version(version: dict) -> tuple[int, int]:
         else:
             await db.mark_segment_unresolved(line["id"])
             unresolved += 1
+    words, not_spoken = await db.count_version_settled(version["version_id"])
+    if not_spoken and (words < NOT_SPOKEN_MIN_WORDS or not_spoken > NOT_SPOKEN_MAX_SHARE * words):
+        moved = await db.unsettle_not_spoken(version["version_id"])
+        placed -= min(placed, moved)
+        unresolved += moved
+        logger.warning("Word timing for '%s': %d line(s) not heard against %d word(s) placed; subtitles may be "
+                       "out of sync, so they stay for review", version["title"], not_spoken, words)
     events.publish("segments_changed", guid=version["plex_guid"])
     plex_summary.refresh_soon(version["plex_guid"])
     logger.info("Word timing for '%s': %d line(s) placed, %d left for review", version["title"], placed, unresolved)

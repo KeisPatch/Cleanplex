@@ -51,12 +51,18 @@ def test_expected_hits_fall_back_to_labels_without_cue_text():
 
 # ── Placing a line (Whisper and ffmpeg replaced) ──────────────────────────────
 
-async def _seed_line(cue_text="Yippee ki-yay, motherfucker.", start=2_049_000, end=2_052_000):
+async def _seed_line(cue_text="Yippee ki-yay, motherfucker.", start=2_049_000, end=2_052_000, placed=0):
+    """Seed one unplaced line; with *placed*, first that many lines already timed to a word each."""
     await db.upsert_scan_job(plex_guid="g", title="Die Hard", file_path="/m/dh.mkv", rating_key="25370",
                              library_id="1", library_title="Movies")
     vid = (await db.get_title_versions("g"))[0]["id"]
-    hits = ss.find_hits([{"start_ms": start, "end_ms": end, "text": cue_text}], PATTERN, ss.DEFAULT_WORDLIST)
+    cues = [{"start_ms": 100_000 * (i + 1), "end_ms": 100_000 * (i + 1) + 1500, "text": "Shit."} for i in range(placed)]
+    cues.append({"start_ms": start, "end_ms": end, "text": cue_text})
+    hits = ss.find_hits(cues, PATTERN, ss.DEFAULT_WORDLIST)
     await db.replace_subtitle_segments("g", "Die Hard", hits, version_id=vid)
+    for seg in (await db.get_segments_for_version(vid))[:placed]:
+        await db.resolve_line_segment(seg["id"], [{"start_ms": seg["start_ms"], "end_ms": seg["start_ms"] + 400,
+                                                   "labels": "shit", "severity": "medium"}])
     return vid
 
 
@@ -323,7 +329,7 @@ def test_a_listed_word_far_from_the_cue_belongs_to_another_line():
 
 @pytest.mark.usefixtures("setup_db")
 async def test_align_version_settles_a_loose_subtitle_and_the_title_becomes_available(monkeypatch):
-    vid = await _seed_line()   # "Yippee ki-yay, motherfucker." at 2,049,000-2,051,000
+    vid = await _seed_line(placed=3)   # "Yippee ki-yay, motherfucker." at 2,049,000-2,051,000
     await db.update_scan_job_status("g", "done")
     await db.set_subtitle_scan_state("g", vid, "Die Hard", "/m/dh.mkv", ss.STATUS_SCANNED, "embedded")
 
@@ -344,7 +350,7 @@ async def test_align_version_settles_a_loose_subtitle_and_the_title_becomes_avai
     assert await word_align.align_version(
         {"plex_guid": "g", "version_id": vid, "title": "Die Hard", "file_path": "/m/dh.mkv"}) == (1, 0)
     segs = await db.get_segments_for_version(vid)
-    assert [s["precision"] for s in segs] == ["not_spoken"]
+    assert sorted(s["precision"] for s in segs) == ["not_spoken", "word", "word", "word"]
     assert await db.get_unresolved_lines() == []
     assert await db.get_filtering_status(["25370"]) == {"25370": True}
 
@@ -411,3 +417,28 @@ async def test_a_not_spoken_line_can_be_sent_back_by_id_but_not_by_retry_all():
     assert await db.retry_unresolved_lines() == 0
     assert await db.retry_unresolved_lines([seg["id"]]) == 1
     assert (await db.get_segments_for_version(vid))[0]["precision"] == "line"
+
+
+@pytest.mark.usefixtures("setup_db")
+async def test_lines_not_heard_in_a_title_that_placed_few_words_stay_for_review(monkeypatch):
+    # Top Gun (2026-12-18): out-of-sync subtitles make Whisper hear other dialogue at every cue, so
+    # "not spoken" outnumbered the words placed. Then the lines go back to unresolved.
+    vid = await _seed_line(placed=1)
+
+    async def fake_audio(path):
+        return {"pos": 0, "centre": True}
+
+    async def fake_read(*args, **kwargs):
+        return np.zeros(10, dtype=np.float32)
+
+    def other_dialogue(model, samples, prompt, offset_ms):
+        return _words(("Happy", 2_049_200, 2_049_600), ("trails,", 2_049_600, 2_050_000), ("cowboy.", 2_050_100, 2_050_700))
+
+    monkeypatch.setattr(word_align, "choose_audio", fake_audio)
+    monkeypatch.setattr(word_align, "read_audio", fake_read)
+    monkeypatch.setattr(word_align, "transcribe", other_dialogue)
+    monkeypatch.setattr(word_align, "on_gpu", lambda: False)
+
+    assert await word_align.align_version(
+        {"plex_guid": "g", "version_id": vid, "title": "Top Gun", "file_path": "/m/dh.mkv"}) == (0, 1)
+    assert sorted(s["precision"] for s in await db.get_segments_for_version(vid)) == ["unresolved", "word"]
