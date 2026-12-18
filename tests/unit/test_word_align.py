@@ -329,7 +329,7 @@ def test_a_listed_word_far_from_the_cue_belongs_to_another_line():
 
 @pytest.mark.usefixtures("setup_db")
 async def test_align_version_settles_a_loose_subtitle_and_the_title_becomes_available(monkeypatch):
-    vid = await _seed_line(placed=3)   # "Yippee ki-yay, motherfucker." at 2,049,000-2,051,000
+    vid = await _seed_line("You did not miss me, little pisser.", placed=3)   # High Life, 2,049,000-2,052,000
     await db.update_scan_job_status("g", "done")
     await db.set_subtitle_scan_state("g", vid, "Die Hard", "/m/dh.mkv", ss.STATUS_SCANNED, "embedded")
 
@@ -340,7 +340,9 @@ async def test_align_version_settles_a_loose_subtitle_and_the_title_becomes_avai
         return np.zeros(10, dtype=np.float32)
 
     def polite(model, samples, prompt, offset_ms):
-        return _words(("Happy", 2_049_200, 2_049_600), ("trails,", 2_049_600, 2_050_000), ("cowboy.", 2_050_100, 2_050_700))
+        # What High Life's audio really says under "You did not miss me, little pisser."
+        return _words(("Well,", 2_049_200, 2_049_500), ("you", 2_049_500, 2_049_700), ("got", 2_049_700, 2_049_900),
+                      ("me,", 2_049_900, 2_050_200), ("juicy", 2_050_300, 2_050_700), ("peach.", 2_050_700, 2_051_200))
 
     monkeypatch.setattr(word_align, "choose_audio", fake_audio)
     monkeypatch.setattr(word_align, "read_audio", fake_read)
@@ -442,3 +444,11 @@ async def test_lines_not_heard_in_a_title_that_placed_few_words_stay_for_review(
     assert await word_align.align_version(
         {"plex_guid": "g", "version_id": vid, "title": "Top Gun", "file_path": "/m/dh.mkv"}) == (0, 1)
     assert sorted(s["precision"] for s in await db.get_segments_for_version(vid)) == ["unresolved", "word"]
+
+
+def test_a_line_with_a_strong_word_is_never_settled_as_not_spoken():
+    heard = (_words(("Watch", 10_100, 10_300), ("your", 10_300, 10_500), ("mouth.", 10_500, 10_900)), [])
+    seg = {"start_ms": 10_000, "end_ms": 11_500, "cue_text": "Watch your fucking mouth.", "severity": "high"}
+    assert word_align.settle(seg, [heard, heard], ["fucking"]).kind == "unresolved"
+    seg["severity"] = "minimal"
+    assert word_align.settle(seg, [heard, heard], ["fucking"]).kind == "not_spoken"

@@ -367,6 +367,10 @@ def settle(segment: dict, attempts: list[tuple[list[dict], list[tuple[int, int, 
             best = kept
     if best:
         return Placement("words", tuple(best))
+    # A strong word is never settled unheard: a missed "Fuck." plays out loud, a wrong review costs a
+    # look. Those lines wait in the review list instead.
+    if (segment.get("severity") or "") == "high":
+        return Placement("unresolved")
     heard = sum(1 for words, _found in unprompted if heard_line(words, segment))
     if heard >= NOT_SPOKEN_TIERS:
         return Placement("not_spoken")
