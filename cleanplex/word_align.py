@@ -7,8 +7,10 @@ faster-whisper (word timestamps on) and replaces the line with one segment per w
 (`precision='word'`), padded by WORD_PAD_MS.
 
 A line Whisper cannot place goes through the fixer tiers below (centre channel, whole mix with a
-wider window, a larger model). A line no tier places becomes `precision='unresolved'` and waits in
-the review list. Enforcement only acts on word-level (or hand-placed) language segments, so a
+wider window, a larger model). When no tier finds every word the subtitle names, the audio decides
+(`settle`): listed words a tier did hear near the cue are muted, and a line at least two tiers heard
+clearly with no listed word becomes `precision='not_spoken'` (a loose subtitle; it never acts).
+Only a line that is still unclear becomes `precision='unresolved'` and waits in the review list. Enforcement only acts on word-level (or hand-placed) language segments, so a
 title's language filtering is "available" only once none of its lines is left unplaced
 (db.get_filtering_status).
 
@@ -300,30 +302,116 @@ def transcribe(model_name: str, samples, prompt: str, offset_ms: int) -> list[di
 # ── Placing one line ──────────────────────────────────────────────────────────
 
 
-async def place_line(file_path: str, audio: dict, segment: dict, pattern: re.Pattern) -> list[tuple[int, int, str]] | None:
-    """Find a stored line's flagged words in the audio, trying each tier; None when no tier finds them all."""
+# Audio-first settling of a line no tier placed in full. Subtitles are often a loose translation
+# ("little pisser" on screen, "juicy peach" spoken), so the audio, not the cue, decides.
+# Speech near the cue counts within this much of its bounds (cues drift from the speech).
+CUE_SLACK_MS = 1000
+# A tier "heard the line" when its words near the cue number at least this share of the cue's
+# words (and at least two): music, effects or silence give a word or two, never the sentence.
+HEARD_SHARE = 0.5
+# Tiers that must hear the line with no listed word before it is settled as not spoken.
+NOT_SPOKEN_TIERS = 2
+# "Not spoken" must stay rare within a title. When a version's not-spoken lines pass this share of
+# the words it did place (or it placed fewer than NOT_SPOKEN_MIN_WORDS), its subtitles are more
+# likely out of sync with the file than loosely translated (Top Gun, 2026-12-18: 51 lines not
+# spoken against 32 words placed), and those lines go back to unresolved.
+NOT_SPOKEN_MAX_SHARE = 0.5
+NOT_SPOKEN_MIN_WORDS = 3
+
+
+@dataclass(frozen=True)
+class Placement:
+    """What word timing concluded about one line.
+
+    kind 'words': mute *found* (every expected word, or the listed words the audio does hold);
+    'not_spoken': the audio holds none of the line's listed words; 'unresolved': no conclusion.
+    """
+
+    kind: str
+    found: tuple[tuple[int, int, str], ...] = ()
+
+
+def _near_cue(words: list[dict], segment: dict) -> list[dict]:
+    a = int(segment["start_ms"]) - CUE_SLACK_MS
+    b = int(segment["end_ms"]) + CUE_SLACK_MS
+    return [w for w in words if w["end_ms"] > a and w["start_ms"] < b and _WORD_CHARS.sub("", w["word"]).strip()]
+
+
+def heard_line(words: list[dict], segment: dict) -> bool:
+    """True when a tier's transcript holds the line's speech: enough words near the cue."""
+    cue_words = len((segment.get("cue_text") or "").split())
+    near = len(_near_cue(words, segment))
+    return near >= 2 and near >= HEARD_SHARE * max(cue_words, 1)
+
+
+def settle(segment: dict, attempts: list[tuple[list[dict], list[tuple[int, int, str]]]], expected: list[str],
+           unprompted: list[tuple[list[dict], list[tuple[int, int, str]]]] | None = None) -> Placement:
+    """Decide a line from every tier's (words, found) once none found all *expected* words.
+
+    The audio wins over the subtitle: listed words a tier heard near the cue are muted (the tier
+    that heard the most), and a line every tier heard clearly without any listed word is not
+    spoken. Only *unprompted* transcripts (no cue text as Whisper's prompt) may decide "not spoken":
+    Whisper treats a prompt as already said and can leave its words out (Iron Claw, 2026-12-18:
+    "And stay out, you son of a bitch!" as the prompt gave only "Or I'll come out of retirement!").
+    Anything less sure stays unresolved, for the review list.
+    """
+    if unprompted is None:
+        unprompted = attempts
+    best: list[tuple[int, int, str]] = []
+    for words, found in attempts:
+        near = _near_cue(words, segment)
+        lo = min((w["start_ms"] for w in near), default=0)
+        hi = max((w["end_ms"] for w in near), default=0)
+        kept = [f for f in found if near and f[1] > lo and f[0] < hi]
+        if len(kept) > len(best):
+            best = kept
+    if best:
+        return Placement("words", tuple(best))
+    # A strong word is never settled unheard: a missed "Fuck." plays out loud, a wrong review costs a
+    # look. Those lines wait in the review list instead.
+    if (segment.get("severity") or "") == "high":
+        return Placement("unresolved")
+    heard = sum(1 for words, _found in unprompted if heard_line(words, segment))
+    if heard >= NOT_SPOKEN_TIERS:
+        return Placement("not_spoken")
+    return Placement("unresolved")
+
+
+async def place_line(file_path: str, audio: dict, segment: dict, pattern: re.Pattern) -> Placement:
+    """Find a stored line's flagged words in the audio, trying each tier, then settle it from the audio."""
     expected = expected_hits(segment, pattern)
     if not expected:
-        return None
-    for tier in TIERS:
-        if tier.centre and not audio.get("centre") and tier is not TIERS[0]:
-            continue  # the same as an earlier whole-mix attempt
-        start = max(0, int(segment["start_ms"]) - tier.margin_ms)
-        end = int(segment["end_ms"]) + tier.margin_ms
-        try:
-            samples = await read_audio(file_path, audio, start, end, tier.centre)
-            words = await _run_tier(tier, samples, segment.get("cue_text") or "", start)
-        except ml_process.ModelProcessDied:
-            raise  # not this line's fault (memory guard or an OOM kill): retried on the next drain
-        except Exception as exc:
-            logger.warning("Word timing failed for line at %d ms (%s): %s", segment["start_ms"], tier.model, exc)
-            continue
-        if words is None:
-            continue  # a GPU-only tier where Whisper has no GPU
-        found = find_words(words, pattern, expected)
-        if len(found) >= len(expected):
-            return found
-    return None
+        return Placement("unresolved")
+    attempts: list[tuple[list[dict], list[tuple[int, int, str]]]] = []
+    unprompted: list[tuple[list[dict], list[tuple[int, int, str]]]] = []
+    cue = segment.get("cue_text") or ""
+    samples_by_tier: dict[int, object] = {}
+    # First with the cue as Whisper's prompt (it steers spelling of names and slang), then without:
+    # a prompt can make Whisper skip the very words it holds (see settle).
+    for prompt in dict.fromkeys((cue, "")):
+        for i, tier in enumerate(TIERS):
+            if tier.centre and not audio.get("centre") and tier is not TIERS[0]:
+                continue  # the same as an earlier whole-mix attempt
+            start = max(0, int(segment["start_ms"]) - tier.margin_ms)
+            end = int(segment["end_ms"]) + tier.margin_ms
+            try:
+                if i not in samples_by_tier:
+                    samples_by_tier[i] = await read_audio(file_path, audio, start, end, tier.centre)
+                words = await _run_tier(tier, samples_by_tier[i], prompt, start)
+            except ml_process.ModelProcessDied:
+                raise  # not this line's fault (memory guard or an OOM kill): retried on the next drain
+            except Exception as exc:
+                logger.warning("Word timing failed for line at %d ms (%s): %s", segment["start_ms"], tier.model, exc)
+                continue
+            if words is None:
+                continue  # a GPU-only tier where Whisper has no GPU
+            found = find_words(words, pattern, expected)
+            if len(found) >= len(expected):
+                return Placement("words", tuple(found))
+            attempts.append((words, found))
+            if not prompt:
+                unprompted.append((words, found))
+    return settle(segment, attempts, expected, unprompted)
 
 
 async def align_version(version: dict) -> tuple[int, int]:
@@ -341,18 +429,28 @@ async def align_version(version: dict) -> tuple[int, int]:
     pattern = build_pattern(wordlist)
     placed = unresolved = 0
     for line in lines:
-        found = await place_line(version["file_path"], audio, line, pattern)
-        if found:
+        result = await place_line(version["file_path"], audio, line, pattern)
+        if result.kind == "words":
             # A censored token ("f***") has no entry of its own: it takes the line's severity.
             words = [{"start_ms": max(0, a - WORD_PAD_MS), "end_ms": b + WORD_PAD_MS, "labels": word,
                       "severity": line.get("severity") or "high" if _CENSORED.match(word)
                       else severity_of(word, wordlist)}
-                     for a, b, word in found]
+                     for a, b, word in result.found]
             await db.resolve_line_segment(line["id"], words)
+            placed += 1
+        elif result.kind == "not_spoken":
+            await db.mark_segment_not_spoken(line["id"])
             placed += 1
         else:
             await db.mark_segment_unresolved(line["id"])
             unresolved += 1
+    words, not_spoken = await db.count_version_settled(version["version_id"])
+    if not_spoken and (words < NOT_SPOKEN_MIN_WORDS or not_spoken > NOT_SPOKEN_MAX_SHARE * words):
+        moved = await db.unsettle_not_spoken(version["version_id"])
+        placed -= min(placed, moved)
+        unresolved += moved
+        logger.warning("Word timing for '%s': %d line(s) not heard against %d word(s) placed; subtitles may be "
+                       "out of sync, so they stay for review", version["title"], not_spoken, words)
     events.publish("segments_changed", guid=version["plex_guid"])
     plex_summary.refresh_soon(version["plex_guid"])
     logger.info("Word timing for '%s': %d line(s) placed, %d left for review", version["title"], placed, unresolved)

@@ -2174,9 +2174,15 @@ PRECISION_LINE = "line"
 PRECISION_WORD = "word"
 PRECISION_MANUAL = "manual"
 PRECISION_UNRESOLVED = "unresolved"
+# A subtitle line whose listed words the audio does not hold: every Whisper tier heard the line's
+# speech and none heard a listed word (a loose subtitle translation). Settled: it never acts, is never
+# shared, and does not keep the title's filtering from being available.
+PRECISION_NOT_SPOKEN = "not_spoken"
 # Language hits that are not placed on a word: they never act, and they keep a title's filtering
 # from counting as available.
 UNPLACED = (PRECISION_LINE, PRECISION_UNRESOLVED)
+# Language hits that never act: unplaced lines and lines the audio showed are not spoken.
+NOT_ACTING = (*UNPLACED, PRECISION_NOT_SPOKEN)
 
 
 async def get_versions_needing_alignment(limit: int = 50) -> list[dict]:
@@ -2244,6 +2250,20 @@ async def mark_segment_unresolved(segment_id: int) -> None:
         await conn.commit()
 
 
+async def mark_segment_not_spoken(segment_id: int) -> bool:
+    """Settle an unplaced line as not spoken (its listed words are not in the audio); True if it changed.
+
+    Only a 'line' or 'unresolved' row moves, so a word placed by hand meanwhile is never overwritten.
+    """
+    async with get_connection() as conn:
+        cur = await conn.execute(
+            "UPDATE segments SET precision=? WHERE id=? AND precision IN (?, ?)",
+            (PRECISION_NOT_SPOKEN, segment_id, *UNPLACED),
+        )
+        await conn.commit()
+        return cur.rowcount > 0
+
+
 async def mark_version_lines_unresolved(version_id: int) -> int:
     """Mark every 'line' segment of a version unresolved (its file could not be read); return how many."""
     async with get_connection() as conn:
@@ -2255,13 +2275,40 @@ async def mark_version_lines_unresolved(version_id: int) -> int:
         return cur.rowcount
 
 
+async def count_version_settled(version_id: int) -> tuple[int, int]:
+    """Return (word segments, not_spoken lines) of a version's subtitle language hits."""
+    async with get_connection() as conn:
+        rows = await conn.execute_fetchall(
+            "SELECT SUM(precision=?), SUM(precision=?) FROM segments WHERE version_id=? AND category='language'"
+            " AND source='subtitles'",
+            (PRECISION_WORD, PRECISION_NOT_SPOKEN, version_id),
+        )
+    words, not_spoken = rows[0] if rows else (0, 0)
+    return int(words or 0), int(not_spoken or 0)
+
+
+async def unsettle_not_spoken(version_id: int) -> int:
+    """Move every 'not_spoken' line of a version back to 'unresolved'; return how many."""
+    async with get_connection() as conn:
+        cur = await conn.execute(
+            "UPDATE segments SET precision=? WHERE version_id=? AND precision=?",
+            (PRECISION_UNRESOLVED, version_id, PRECISION_NOT_SPOKEN),
+        )
+        await conn.commit()
+        return cur.rowcount
+
+
 async def retry_unresolved_lines(segment_ids: list[int] | None = None) -> int:
-    """Put unresolved segments (all, or the given ids) back as 'line' for word timing; return how many."""
+    """Put unresolved segments (all, or the given ids) back as 'line' for word timing; return how many.
+
+    Given ids may also be 'not_spoken' lines, so a wrong settle can be re-checked; "all" retries only
+    unresolved ones.
+    """
     async with get_connection() as conn:
         if segment_ids:
             cur = await conn.execute(
-                f"UPDATE segments SET precision=? WHERE precision=? AND id IN ({','.join('?' * len(segment_ids))})",
-                (PRECISION_LINE, PRECISION_UNRESOLVED, *segment_ids),
+                f"UPDATE segments SET precision=? WHERE precision IN (?, ?) AND id IN ({','.join('?' * len(segment_ids))})",
+                (PRECISION_LINE, PRECISION_UNRESOLVED, PRECISION_NOT_SPOKEN, *segment_ids),
             )
         else:
             cur = await conn.execute(

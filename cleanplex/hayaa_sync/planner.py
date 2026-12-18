@@ -77,8 +77,9 @@ class PushPlanner:
                 # The scan found something, even if the user or the verifier later dismissed it, so
                 # the title is not "clean"; a dismissal is expressed by the reject vote instead.
                 machine_found = True
-            if fam == "subtitles" and seg.get("precision") in db.UNPLACED:
-                # Only word-level timings are shared; a whole subtitle line is not a detection.
+            if fam == "subtitles" and seg.get("precision") in db.NOT_ACTING:
+                # Only word-level timings are shared; a whole subtitle line (placed or found not
+                # spoken) is not a detection.
                 continue
             if fam and fp in (0, db.FP_COMMUNITY):
                 body: dict[str, Any] = {
