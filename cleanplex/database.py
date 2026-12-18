@@ -2174,9 +2174,15 @@ PRECISION_LINE = "line"
 PRECISION_WORD = "word"
 PRECISION_MANUAL = "manual"
 PRECISION_UNRESOLVED = "unresolved"
+# A subtitle line whose listed words the audio does not hold: every Whisper tier heard the line's
+# speech and none heard a listed word (a loose subtitle translation). Settled: it never acts, is never
+# shared, and does not keep the title's filtering from being available.
+PRECISION_NOT_SPOKEN = "not_spoken"
 # Language hits that are not placed on a word: they never act, and they keep a title's filtering
 # from counting as available.
 UNPLACED = (PRECISION_LINE, PRECISION_UNRESOLVED)
+# Language hits that never act: unplaced lines and lines the audio showed are not spoken.
+NOT_ACTING = (*UNPLACED, PRECISION_NOT_SPOKEN)
 
 
 async def get_versions_needing_alignment(limit: int = 50) -> list[dict]:
@@ -2242,6 +2248,20 @@ async def mark_segment_unresolved(segment_id: int) -> None:
             (PRECISION_UNRESOLVED, segment_id, PRECISION_LINE),
         )
         await conn.commit()
+
+
+async def mark_segment_not_spoken(segment_id: int) -> bool:
+    """Settle an unplaced line as not spoken (its listed words are not in the audio); True if it changed.
+
+    Only a 'line' or 'unresolved' row moves, so a word placed by hand meanwhile is never overwritten.
+    """
+    async with get_connection() as conn:
+        cur = await conn.execute(
+            "UPDATE segments SET precision=? WHERE id=? AND precision IN (?, ?)",
+            (PRECISION_NOT_SPOKEN, segment_id, *UNPLACED),
+        )
+        await conn.commit()
+        return cur.rowcount > 0
 
 
 async def mark_version_lines_unresolved(version_id: int) -> int:

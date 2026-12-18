@@ -7,8 +7,10 @@ faster-whisper (word timestamps on) and replaces the line with one segment per w
 (`precision='word'`), padded by WORD_PAD_MS.
 
 A line Whisper cannot place goes through the fixer tiers below (centre channel, whole mix with a
-wider window, a larger model). A line no tier places becomes `precision='unresolved'` and waits in
-the review list. Enforcement only acts on word-level (or hand-placed) language segments, so a
+wider window, a larger model). When no tier finds every word the subtitle names, the audio decides
+(`settle`): listed words a tier did hear near the cue are muted, and a line at least two tiers heard
+clearly with no listed word becomes `precision='not_spoken'` (a loose subtitle; it never acts).
+Only a line that is still unclear becomes `precision='unresolved'` and waits in the review list. Enforcement only acts on word-level (or hand-placed) language segments, so a
 title's language filtering is "available" only once none of its lines is left unplaced
 (db.get_filtering_status).
 
@@ -300,11 +302,71 @@ def transcribe(model_name: str, samples, prompt: str, offset_ms: int) -> list[di
 # ── Placing one line ──────────────────────────────────────────────────────────
 
 
-async def place_line(file_path: str, audio: dict, segment: dict, pattern: re.Pattern) -> list[tuple[int, int, str]] | None:
-    """Find a stored line's flagged words in the audio, trying each tier; None when no tier finds them all."""
+# Audio-first settling of a line no tier placed in full. Subtitles are often a loose translation
+# ("little pisser" on screen, "juicy peach" spoken), so the audio, not the cue, decides.
+# Speech near the cue counts within this much of its bounds (cues drift from the speech).
+CUE_SLACK_MS = 1000
+# A tier "heard the line" when its words near the cue number at least this share of the cue's
+# words (and at least two): music, effects or silence give a word or two, never the sentence.
+HEARD_SHARE = 0.5
+# Tiers that must hear the line with no listed word before it is settled as not spoken.
+NOT_SPOKEN_TIERS = 2
+
+
+@dataclass(frozen=True)
+class Placement:
+    """What word timing concluded about one line.
+
+    kind 'words': mute *found* (every expected word, or the listed words the audio does hold);
+    'not_spoken': the audio holds none of the line's listed words; 'unresolved': no conclusion.
+    """
+
+    kind: str
+    found: tuple[tuple[int, int, str], ...] = ()
+
+
+def _near_cue(words: list[dict], segment: dict) -> list[dict]:
+    a = int(segment["start_ms"]) - CUE_SLACK_MS
+    b = int(segment["end_ms"]) + CUE_SLACK_MS
+    return [w for w in words if w["end_ms"] > a and w["start_ms"] < b and _WORD_CHARS.sub("", w["word"]).strip()]
+
+
+def heard_line(words: list[dict], segment: dict) -> bool:
+    """True when a tier's transcript holds the line's speech: enough words near the cue."""
+    cue_words = len((segment.get("cue_text") or "").split())
+    near = len(_near_cue(words, segment))
+    return near >= 2 and near >= HEARD_SHARE * max(cue_words, 1)
+
+
+def settle(segment: dict, attempts: list[tuple[list[dict], list[tuple[int, int, str]]]], expected: list[str]) -> Placement:
+    """Decide a line from every tier's (words, found) once none found all *expected* words.
+
+    The audio wins over the subtitle: listed words a tier heard near the cue are muted (the tier
+    that heard the most), and a line every tier heard clearly without any listed word is not
+    spoken. Anything less sure stays unresolved, for the review list.
+    """
+    best: list[tuple[int, int, str]] = []
+    for words, found in attempts:
+        near = _near_cue(words, segment)
+        lo = min((w["start_ms"] for w in near), default=0)
+        hi = max((w["end_ms"] for w in near), default=0)
+        kept = [f for f in found if near and f[1] > lo and f[0] < hi]
+        if len(kept) > len(best):
+            best = kept
+    if best:
+        return Placement("words", tuple(best))
+    heard = sum(1 for words, _found in attempts if heard_line(words, segment))
+    if heard >= NOT_SPOKEN_TIERS:
+        return Placement("not_spoken")
+    return Placement("unresolved")
+
+
+async def place_line(file_path: str, audio: dict, segment: dict, pattern: re.Pattern) -> Placement:
+    """Find a stored line's flagged words in the audio, trying each tier, then settle it from the audio."""
     expected = expected_hits(segment, pattern)
     if not expected:
-        return None
+        return Placement("unresolved")
+    attempts: list[tuple[list[dict], list[tuple[int, int, str]]]] = []
     for tier in TIERS:
         if tier.centre and not audio.get("centre") and tier is not TIERS[0]:
             continue  # the same as an earlier whole-mix attempt
@@ -322,8 +384,9 @@ async def place_line(file_path: str, audio: dict, segment: dict, pattern: re.Pat
             continue  # a GPU-only tier where Whisper has no GPU
         found = find_words(words, pattern, expected)
         if len(found) >= len(expected):
-            return found
-    return None
+            return Placement("words", tuple(found))
+        attempts.append((words, found))
+    return settle(segment, attempts, expected)
 
 
 async def align_version(version: dict) -> tuple[int, int]:
@@ -341,14 +404,17 @@ async def align_version(version: dict) -> tuple[int, int]:
     pattern = build_pattern(wordlist)
     placed = unresolved = 0
     for line in lines:
-        found = await place_line(version["file_path"], audio, line, pattern)
-        if found:
+        result = await place_line(version["file_path"], audio, line, pattern)
+        if result.kind == "words":
             # A censored token ("f***") has no entry of its own: it takes the line's severity.
             words = [{"start_ms": max(0, a - WORD_PAD_MS), "end_ms": b + WORD_PAD_MS, "labels": word,
                       "severity": line.get("severity") or "high" if _CENSORED.match(word)
                       else severity_of(word, wordlist)}
-                     for a, b, word in found]
+                     for a, b, word in result.found]
             await db.resolve_line_segment(line["id"], words)
+            placed += 1
+        elif result.kind == "not_spoken":
+            await db.mark_segment_not_spoken(line["id"])
             placed += 1
         else:
             await db.mark_segment_unresolved(line["id"])

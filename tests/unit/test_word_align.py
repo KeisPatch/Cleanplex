@@ -272,3 +272,93 @@ async def test_a_dying_whisper_process_leaves_the_line_for_the_next_run(monkeypa
 
     assert await db.get_unresolved_lines() == []
     assert len(await db.get_versions_needing_alignment(limit=50)) == 1
+
+
+# ── Audio-first settling (loose subtitle translations) ────────────────────────
+# High Life's embedded English track is a loose translation: Whisper heard every line clearly, but
+# not the words the subtitle names. Real transcripts from 2026-12-18.
+
+def _line(start, end, cue):
+    return {"start_ms": start, "end_ms": end, "cue_text": cue}
+
+
+def test_a_line_every_tier_heard_without_a_listed_word_is_not_spoken():
+    seg = _line(2_956_954, 2_958_038, "Shut up.")
+    heard = _words(("Be", 2_956_900, 2_957_100), ("quiet.", 2_957_100, 2_957_600),
+                   ("Stop", 2_957_900, 2_958_100), ("lying.", 2_958_100, 2_958_500))
+    out = word_align.settle(seg, [(heard, []), (heard, []), (heard, [])], ["shut up"])
+    assert out == word_align.Placement("not_spoken")
+
+
+def test_listed_words_the_audio_does_hold_are_muted_instead_of_the_subtitles():
+    seg = _line(3_053_717, 3_054_969, "Fucking bitch!")
+    words = _words(("Goddamn", 3_053_617, 3_054_277), ("sloop.", 3_054_300, 3_054_700))
+    found = word_align.find_words(words, PATTERN, ["fucking", "bitch"])
+    out = word_align.settle(seg, [(words, found), (words, found)], ["fucking", "bitch"])
+    assert out.kind == "words" and [w for _a, _b, w in out.found] == ["goddamn"]
+    assert out.found[0][:2] == (3_053_617, 3_054_277)
+
+
+def test_music_or_a_word_or_two_is_not_enough_to_call_a_line_not_spoken():
+    seg = _line(2_049_000, 2_051_000, "Yippee ki-yay, motherfucker.")
+    music = _words(("music", 2_049_000, 2_050_000))
+    assert word_align.settle(seg, [(music, []), (music, []), (music, [])], ["motherfucker"]).kind == "unresolved"
+
+
+def test_one_tier_hearing_the_line_is_not_enough_to_call_it_not_spoken():
+    seg = _line(2_419_834, 2_424_005, "But how can you still believe in your crappy mission?")
+    heard = _words(*[(w, 2_419_900 + i * 300, 2_420_100 + i * 300)
+                     for i, w in enumerate("I just don't understand how you can still believe in your class 2 mission.".split())])
+    assert word_align.settle(seg, [(heard, []), ([], [])], ["crappy"]).kind == "unresolved"
+    assert word_align.settle(seg, [(heard, []), (heard, [])], ["crappy"]).kind == "not_spoken"
+
+
+def test_a_listed_word_far_from_the_cue_belongs_to_another_line():
+    seg = _line(3_000_000, 3_001_500, "You little pisser.")
+    words = _words(("Oh,", 3_000_000, 3_000_200), ("you", 3_000_200, 3_000_400), ("peach.", 3_000_400, 3_000_900),
+                   ("Damn", 3_004_000, 3_004_300))   # in the wide window, another cue's word
+    found = word_align.find_words(words, PATTERN, ["pisser"])
+    assert found and word_align.settle(seg, [(words, found)], ["pisser"]).kind != "words"
+
+
+@pytest.mark.usefixtures("setup_db")
+async def test_align_version_settles_a_loose_subtitle_and_the_title_becomes_available(monkeypatch):
+    vid = await _seed_line()   # "Yippee ki-yay, motherfucker." at 2,049,000-2,051,000
+    await db.update_scan_job_status("g", "done")
+    await db.set_subtitle_scan_state("g", vid, "Die Hard", "/m/dh.mkv", ss.STATUS_SCANNED, "embedded")
+
+    async def fake_audio(path):
+        return {"pos": 0, "centre": True}
+
+    async def fake_read(*args, **kwargs):
+        return np.zeros(10, dtype=np.float32)
+
+    def polite(model, samples, prompt, offset_ms):
+        return _words(("Happy", 2_049_200, 2_049_600), ("trails,", 2_049_600, 2_050_000), ("cowboy.", 2_050_100, 2_050_700))
+
+    monkeypatch.setattr(word_align, "choose_audio", fake_audio)
+    monkeypatch.setattr(word_align, "read_audio", fake_read)
+    monkeypatch.setattr(word_align, "transcribe", polite)
+    monkeypatch.setattr(word_align, "on_gpu", lambda: False)
+
+    assert await word_align.align_version(
+        {"plex_guid": "g", "version_id": vid, "title": "Die Hard", "file_path": "/m/dh.mkv"}) == (1, 0)
+    segs = await db.get_segments_for_version(vid)
+    assert [s["precision"] for s in segs] == ["not_spoken"]
+    assert await db.get_unresolved_lines() == []
+    assert await db.get_filtering_status(["25370"]) == {"25370": True}
+
+
+def test_a_not_spoken_line_never_acts():
+    from cleanplex import filter_engine
+    seg = {"category": "language", "severity": "high", "precision": "not_spoken", "action": "mute"}
+    assert not filter_engine._is_filtered(seg, {})
+
+
+@pytest.mark.usefixtures("setup_db")
+async def test_not_spoken_never_overwrites_a_word_placed_by_hand():
+    vid = await _seed_line()
+    line = (await db.get_line_segments(vid))[0]
+    await db.place_segment_manually(line["id"], 2_050_000, 2_050_800)
+    assert await db.mark_segment_not_spoken(line["id"]) is False
+    assert (await db.get_segments_for_version(vid))[0]["precision"] == "manual"
