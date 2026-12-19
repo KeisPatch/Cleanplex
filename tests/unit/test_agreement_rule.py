@@ -186,3 +186,19 @@ def test_siglips_text_model_always_runs_on_the_cpu(monkeypatch):
     siglip_detector._session("vision_model.onnx")
     assert [c for _, c in calls] == [True, False]
     siglip_detector.release_thread_sessions()
+
+
+async def test_a_scene_shot_below_the_detectors_bar_is_no_vote(tmp_path):
+    # Oppenheimer (2026-12-19): 32 below-bar shots covered most of the film and backed every SigLIP hit.
+    await _job(tmp_path)
+    nude = await db.insert_segment(plex_guid="g", title="T", start_ms=10_000, end_ms=20_000, confidence=0.87,
+                                   source="siglip", evidence=db.EVIDENCE_PERSIST)
+    await db.replace_sexscene_segments("g", "T", [{
+        "start_ms": 15_000, "end_ms": 40_000, "confidence": 0.4, "state": "pending_review", "severity": "high",
+        "action": "skip", "labels": "", "signals": {}, "thumbs": [], "reason": ""}])
+
+    rows = {r["id"]: r for r in await db.get_nudity_gate_rows(["g"])}
+
+    assert rows[nude]["other_vote"] == 0
+    await nudity_gate.evaluate(["g"])
+    assert nude not in {s["id"] for s in await db.get_segments_for_guid("g")}

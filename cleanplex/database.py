@@ -5579,7 +5579,8 @@ async def get_nudity_gate_rows(guids: list[str] | None = None) -> list[dict]:
     or community rejection and a pending review are never touched. Each row: id, plex_guid, title,
     false_positive, confidence, corroborated, evidence, source, content_rating, year, sex_nudity ('' when
     unknown), and other_vote: 1 when the other kind of detector overlaps it (for a nudity segment, a
-    sex-scene segment acting or waiting for review; for a sex-scene segment, a nudity detector segment
+    sex-scene segment over the detector's own bar, acting or held (never one below it, waiting for review:
+    on Oppenheimer those covered most of the film, 2026-12-19); for a sex-scene segment, a nudity detector segment
     acting or held by the agreement rule), else 0. The scene detector's own segments are included.
     guids limits it to those titles (chunked); None means every title.
     """
@@ -5595,7 +5596,7 @@ async def get_nudity_gate_rows(guids: list[str] | None = None) -> list[dict]:
         "  AND o.start_ms < s.end_ms AND o.end_ms > s.start_ms) "
         "ELSE EXISTS (SELECT 1 FROM segments o WHERE o.plex_guid = s.plex_guid "
         "  AND COALESCE(o.version_id, 0) = COALESCE(s.version_id, 0) AND o.source = ? "
-        f"  AND COALESCE(o.false_positive, 0) IN (0, {FP_PENDING}) "
+        f"  AND COALESCE(o.false_positive, 0) IN (0, {FP_UNCORROBORATED}) "
         "  AND o.start_ms < s.end_ms AND o.end_ms > s.start_ms) END AS other_vote "
         "FROM segments s JOIN scan_jobs j ON j.plex_guid = s.plex_guid "
         "LEFT JOIN content_advisory a ON a.plex_guid = s.plex_guid "
