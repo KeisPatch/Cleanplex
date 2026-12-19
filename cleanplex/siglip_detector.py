@@ -195,18 +195,26 @@ async def ensure_models_async() -> bool:
 
 
 def _session(name: str):
-    """One onnxruntime session per model per worker thread, like the NudeNet detector."""
+    """One onnxruntime session per model per worker thread, like the NudeNet detector.
+
+    The text model always runs on the CPU: it runs once per prompt set (the embeddings are cached on
+    disk) and does not fit in a capped GPU arena. On onyx (512 MB cap) it failed on every frame, so
+    SigLIP scored nothing from 2026-12-18 14:43 until this was found.
+    """
     sessions = getattr(_thread_local, "sessions", None)
     if sessions is None:
         sessions = _thread_local.sessions = {}
     if name not in sessions:
-        sessions[name] = ort_runtime.new_session(str(SIGLIP_DIR / name))
+        sessions[name] = ort_runtime.new_session(str(SIGLIP_DIR / name), cpu_only=name == "text_model.onnx")
     return sessions[name]
 
 
 def release_thread_sessions() -> None:
     """Drop this thread's SigLIP sessions, for threads that are not in the scanner's pool."""
     _thread_local.sessions = {}
+
+
+_logged_errors: set[str] = set()
 
 
 def _normalize(x: np.ndarray) -> np.ndarray:
@@ -288,7 +296,11 @@ def score_frame(jpeg_bytes: bytes, enabled_labels: set[str]) -> tuple[float, str
         probs = np.exp(logits - logits.max())
         probs /= probs.sum()
     except Exception as exc:
-        logger.debug("SigLIP scoring error: %s", exc)
+        # Warn once per distinct error: a failure on every frame would otherwise look like no nudity.
+        message = str(exc)[:300]
+        if message not in _logged_errors:
+            _logged_errors.add(message)
+            logger.warning("SigLIP scoring failed: %s", message)
         return 0.0, ""
     by_label: dict[str, float] = {}
     for prob, label in zip(probs, owner):

@@ -82,11 +82,14 @@ def providers() -> list:
     return chosen
 
 
-def new_session(model_path: str):
-    """InferenceSession with the capped options and providers(); CPU only if CUDA cannot start it."""
+def new_session(model_path: str, cpu_only: bool = False):
+    """InferenceSession with the capped options and providers(); CPU only if CUDA cannot start it.
+
+    cpu_only: for a model run once and too big for the GPU cap (SigLIP's text model, 421 MB).
+    """
     import onnxruntime as ort
 
-    wanted = providers()
+    wanted = ["CPUExecutionProvider"] if cpu_only else providers()
     try:
         session = ort.InferenceSession(model_path, sess_options=session_options(), providers=wanted)
     except Exception as exc:

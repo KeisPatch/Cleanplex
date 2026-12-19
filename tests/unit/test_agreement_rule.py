@@ -174,3 +174,15 @@ async def test_hits_closer_than_the_scene_search_are_one_segment(tmp_path):
     segs = await _scan(Film(lambda t: 0.8 if t in (20_000, 30_000) else 0.0, length_ms=90_000),
                        refine_ms=500, context_ms=15_000)
     assert len(segs) == 1
+
+
+def test_siglips_text_model_always_runs_on_the_cpu(monkeypatch):
+    # On onyx's 512 MB GPU cap the text model failed on every frame and SigLIP silently scored 0.
+    from cleanplex import ort_runtime, siglip_detector
+    calls = []
+    monkeypatch.setattr(ort_runtime, "new_session", lambda path, cpu_only=False: calls.append((path, cpu_only)) or object())
+    siglip_detector.release_thread_sessions()
+    siglip_detector._session("text_model.onnx")
+    siglip_detector._session("vision_model.onnx")
+    assert [c for _, c in calls] == [True, False]
+    siglip_detector.release_thread_sessions()
