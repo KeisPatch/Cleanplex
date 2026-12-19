@@ -233,8 +233,10 @@ async def test_run_title_writes_segments_and_records_the_run(setup_db, fake_pipe
     vid = await _title()
     result = await detector.run_title("g")
     assert result is not None
-    rows = await db.get_segments_for_guid("g")
+    rows = await db.get_segments_for_guid("g", include_false_positives=True)
     assert [(r["start_ms"], r["source"], r["detector"]) for r in rows] == [(19_500, "sexscene", "sexscene-v1")]
+    # No nudity detector overlaps it, so the agreement rule holds it back.
+    assert rows[0]["false_positive"] == db.FP_UNCORROBORATED
     assert (await db.get_sexscene_run(vid))["segments"] == 1
 
 
