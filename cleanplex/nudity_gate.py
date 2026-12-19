@@ -8,8 +8,9 @@ are never touched), one of four reversible states stored in segments.false_posit
   NR, blank and unknown ratings are never excluded: nothing can be inferred from them.
 - 7 (db.FP_ADVISORY): the title's parents guide says no sex or nudity, unless the segment is 0.90
   or more confident (and its rating is not excluded).
-- 6 (db.FP_UNCORROBORATED): a PG-13 title's segment that neither both detectors flagged nor reaches
-  0.90 confidence.
+- 6 (db.FP_UNCORROBORATED): a segment the agreement rule holds back (every rating): under 0.85 with
+  fewer than two of its checks agreeing, or a scene-detector segment no nudity detector overlaps.
+  Segments stored before the rule (no evidence) keep the old PG-13 rule: not both detectors, under 0.90.
 - 0: acts as before (R, NC-17, unrated and everything else).
 
 Only rows at 0 or a gate state move, so a person's false-positive mark, a verifier or community
@@ -87,6 +88,26 @@ def rating_class(content_rating: str | None, year: int | None, policy: Policy) -
     return PG13 if rating == "PG-13" else NORMAL
 
 
+# Agreement rule, every rating: one NudeNet frame at 0.6 alone made a skip (High Life, 2026-12-18: two
+# false positives at 0.63 and 0.69). A nudity segment acts when NudeNet is this sure on its own, or when
+# two of its checks agree: the scene lasted, SigLIP saw it on the peak frame, the scene detector flagged it.
+AGREE_CONFIDENT = 0.85
+AGREE_VOTES = 2
+
+
+def votes(row: dict) -> int:
+    """How many checks back a nudity segment: its evidence bits plus the scene detector's overlap."""
+    bits = int(row.get("evidence") or 0)
+    return bin(bits & (db.EVIDENCE_PERSIST | db.EVIDENCE_SIGLIP)).count("1") + int(bool(row.get("other_vote")))
+
+
+def agrees(row: dict) -> bool:
+    """True when a segment stored with evidence may act under the agreement rule."""
+    if row.get("source") == "scanner" and float(row.get("confidence") or 0) >= AGREE_CONFIDENT:
+        return True
+    return votes(row) >= AGREE_VOTES
+
+
 def desired_state(row: dict, policy: Policy) -> int:
     """The gate state (0, 5, 6 or 7) for one row of db.get_nudity_gate_rows."""
     cls = rating_class(row.get("content_rating"), row.get("year"), policy)
@@ -95,6 +116,13 @@ def desired_state(row: dict, policy: Policy) -> int:
     confident = float(row.get("confidence") or 0) >= CONFIDENT
     if (row.get("sex_nudity") or "").lower() == "none" and not confident:
         return db.FP_ADVISORY
+    if row.get("source") == db.SEXSCENE_SOURCE:
+        # The scene detector flags far more than nudity (High Life, 2026-12-18: 57 scenes): it skips
+        # only where a nudity detector agrees.
+        return 0 if row.get("other_vote") else db.FP_UNCORROBORATED
+    if row.get("evidence") is not None:
+        return 0 if agrees(row) else db.FP_UNCORROBORATED
+    # Stored before the agreement rule: the PG-13 rule as it was.
     if cls == PG13 and not confident and row.get("corroborated") != 1:
         return db.FP_UNCORROBORATED
     return 0

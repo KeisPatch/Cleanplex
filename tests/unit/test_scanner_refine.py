@@ -72,7 +72,7 @@ async def _scan(film, tmp_path, *, refine_ms=500, parts=1, context_ms=0, **cfg):
          patch.object(scanner, "_classify_frame", film.classify_for(0)), \
          patch.object(scanner, "THUMBNAILS_DIR", thumbs):
         await scanner.scan_video("g", config)
-    return await db.get_segments_for_guid("g"), thumbs
+    return await db.get_segments_for_guid("g", include_false_positives=True), thumbs
 
 
 def _scores(table, default=0.1):
@@ -213,7 +213,7 @@ async def test_second_part_window_is_asked_in_part_time_and_stored_in_film_time(
          patch.object(scanner, "THUMBNAILS_DIR", scanner.Path(db.get_db_path()).parent / "thumbs"):
         await scanner.scan_video("g", config)
 
-    segs = await db.get_segments_for_guid("g")
+    segs = await db.get_segments_for_guid("g", include_false_positives=True)
     assert len(segs) == 1
     assert segs[0]["start_ms"] == 40_000  # part 1 is 30 s long, so part time 10 s is film time 40 s
     assert segs[0]["thumbnail_ms"] == 40_000
@@ -240,7 +240,7 @@ async def _scan_siglip(film, siglip_score_at, *, nudenet=None, min_hits=1):
          patch.object(scanner.siglip_detector, "ensure_models_async", AsyncMock(return_value=True)), \
          patch.object(scanner, "THUMBNAILS_DIR", scanner.Path(db.get_db_path()).parent / "thumbs"):
         await scanner.scan_video("g", config)
-    return await db.get_segments_for_guid("g")
+    return await db.get_segments_for_guid("g", include_false_positives=True)
 
 
 async def test_a_siglip_segment_is_refined_with_siglip(tmp_path):

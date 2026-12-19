@@ -138,7 +138,7 @@ async def _scan(credits_at, *, ignore_credits=True, frames=20, siglip_hits=froze
          patch.object(scanner.siglip_detector, "ensure_models_async", AsyncMock(return_value=True)), \
          patch.object(scanner, "THUMBNAILS_DIR", scanner.Path(db.get_db_path()).parent / "thumbs"):
         await scanner.scan_video(media_guid, config)
-    return await db.get_segments_for_guid(media_guid), seen
+    return await db.get_segments_for_guid(media_guid, include_false_positives=True), seen
 
 
 async def _job(tmp_path, rating_key="42"):

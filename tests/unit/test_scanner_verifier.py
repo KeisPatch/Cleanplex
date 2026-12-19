@@ -21,8 +21,8 @@ def _film():
 async def test_a_cluster_the_verifier_rejects_is_not_inserted(tmp_path):
     await _job(tmp_path)
     with patch.object(verifier, "judge_jpeg", return_value=(True, 2.5)) as judge:
-        segs, _ = await _scan(_film(), tmp_path, verifier_loss_pct=10)
-    assert segs == []
+        await _scan(_film(), tmp_path, verifier_loss_pct=10)
+    assert await db.get_segments_for_guid("g") == []  # stored inactive (verifier state), never acting
     assert judge.call_args.args[1:] == ("nudenet:FEMALE_BREAST_EXPOSED", 10)
 
 

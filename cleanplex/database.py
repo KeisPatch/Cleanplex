@@ -716,6 +716,10 @@ async def init_db() -> None:
             # FEMALE_BREAST_EXPOSED into FEMALE_BREAST_COVERED (the original label and scores).
             "ALTER TABLE segments ADD COLUMN detector_note TEXT DEFAULT ''",
             "ALTER TABLE removed_segments ADD COLUMN detector_note TEXT DEFAULT ''",
+            # Agreement rule (nudity_gate.desired_state): which checks besides the detector itself
+            # backed a nudity segment, EVIDENCE_* bits. NULL for segments stored before it existed.
+            "ALTER TABLE segments ADD COLUMN evidence INTEGER",
+            "ALTER TABLE removed_segments ADD COLUMN evidence INTEGER",
         ]
         for stmt in migrations:
             try:
@@ -1767,7 +1771,7 @@ async def get_verifier_training_rows(max_kept_per_group: int) -> list[dict]:
 _SEGMENT_COLS = (
     "id, plex_guid, version_id, title, start_ms, end_ms, confidence, thumbnail_path, created_at, labels, category, severity, "
     "action, channel, source, language, detector, false_positive, hover_status, thumbnail_ms, refined_at, "
-    "corroborated, detector_note"
+    "corroborated, detector_note, evidence"
 )
 
 
@@ -2470,6 +2474,7 @@ async def insert_segment(
     version_id: int | None = None,
     corroborated: int | None = None,
     detector_note: str = "",
+    evidence: int | None = None,
 ) -> int:
     """Insert one segment and return its row id; false_positive 2 stores a verifier rejection (inactive, undoable).
 
@@ -2486,10 +2491,10 @@ async def insert_segment(
         cursor = await conn.execute(
             "INSERT INTO segments(plex_guid, version_id, title, start_ms, end_ms, confidence, thumbnail_path, "
             "labels, category, severity, action, channel, source, detector, thumbnail_ms, false_positive, corroborated, "
-            "detector_note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "detector_note, evidence) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (plex_guid, vid, title, start_ms, end_ms, confidence, thumbnail_path, labels,
              category, severity, action, channel, source, detector, thumbnail_ms, false_positive, corroborated,
-             detector_note),
+             detector_note, evidence),
         )
         segment_id = cursor.lastrowid
         # A rescan rewrites segments, so a window the user already marked as a false
@@ -5562,6 +5567,9 @@ async def get_sexscene_run(version_id: int) -> dict | None:
 # Sources whose nudity segments the gate governs: this server's detectors and pulled Hayaa claims
 # (other servers' detectors). Imported skip files are the user's own data and are never gated.
 NUDITY_GATE_SOURCES = ("scanner", "siglip", "hayaa")
+# Evidence bits a scanner stores on a nudity segment (segments.evidence): the scene lasted (several
+# NudeNet frames), and SigLIP agreed on the peak frame. The scene detector's vote is read at gate time.
+EVIDENCE_PERSIST, EVIDENCE_SIGLIP = 1, 2
 
 
 async def get_nudity_gate_rows(guids: list[str] | None = None) -> list[dict]:
@@ -5569,27 +5577,41 @@ async def get_nudity_gate_rows(guids: list[str] | None = None) -> list[dict]:
 
     Only rows that act or carry a gate state (false_positive 0, 5, 6, 7): a person's mark, a verifier
     or community rejection and a pending review are never touched. Each row: id, plex_guid, title,
-    false_positive, confidence, corroborated, content_rating, year, sex_nudity ('' when unknown).
+    false_positive, confidence, corroborated, evidence, source, content_rating, year, sex_nudity ('' when
+    unknown), and other_vote: 1 when the other kind of detector overlaps it (for a nudity segment, a
+    sex-scene segment acting or waiting for review; for a sex-scene segment, a nudity detector segment
+    acting or held by the agreement rule), else 0. The scene detector's own segments are included.
     guids limits it to those titles (chunked); None means every title.
     """
+    gate = ", ".join(str(c) for c in FP_GATE)
+    detectors = _in(list(NUDITY_GATE_SOURCES))
     base = (
         "SELECT s.id, s.plex_guid, COALESCE(j.title, s.title) AS title, COALESCE(s.false_positive, 0) AS false_positive, "
-        "COALESCE(s.confidence, 0) AS confidence, s.corroborated, COALESCE(j.content_rating, '') AS content_rating, "
-        "j.year, COALESCE(a.sex_nudity, '') AS sex_nudity "
+        "COALESCE(s.confidence, 0) AS confidence, s.corroborated, s.evidence, s.source, "
+        "COALESCE(j.content_rating, '') AS content_rating, j.year, COALESCE(a.sex_nudity, '') AS sex_nudity, "
+        "CASE WHEN s.source = ? THEN EXISTS (SELECT 1 FROM segments o WHERE o.plex_guid = s.plex_guid "
+        "  AND COALESCE(o.version_id, 0) = COALESCE(s.version_id, 0) AND o.category = 'nudity' "
+        f"  AND o.source IN ({detectors}) AND COALESCE(o.false_positive, 0) IN (0, {FP_UNCORROBORATED}) "
+        "  AND o.start_ms < s.end_ms AND o.end_ms > s.start_ms) "
+        "ELSE EXISTS (SELECT 1 FROM segments o WHERE o.plex_guid = s.plex_guid "
+        "  AND COALESCE(o.version_id, 0) = COALESCE(s.version_id, 0) AND o.source = ? "
+        f"  AND COALESCE(o.false_positive, 0) IN (0, {FP_PENDING}) "
+        "  AND o.start_ms < s.end_ms AND o.end_ms > s.start_ms) END AS other_vote "
         "FROM segments s JOIN scan_jobs j ON j.plex_guid = s.plex_guid "
         "LEFT JOIN content_advisory a ON a.plex_guid = s.plex_guid "
-        f"WHERE s.category = 'nudity' AND s.source IN ({_in(list(NUDITY_GATE_SOURCES))}) "
-        f"AND COALESCE(s.false_positive, 0) IN (0, {', '.join(str(c) for c in FP_GATE)})"
+        f"WHERE ((s.category = 'nudity' AND s.source IN ({detectors})) OR s.source = ?) "
+        f"AND COALESCE(s.false_positive, 0) IN (0, {gate})"
     )
+    params = (SEXSCENE_SOURCE, *NUDITY_GATE_SOURCES, SEXSCENE_SOURCE, *NUDITY_GATE_SOURCES, SEXSCENE_SOURCE)
     async with get_connection() as conn:
         if guids is None:
-            rows = await conn.execute_fetchall(base, NUDITY_GATE_SOURCES)
+            rows = await conn.execute_fetchall(base, params)
             return [dict(r) for r in rows]
         out: list[dict] = []
         for i in range(0, len(guids), 500):
             chunk = guids[i:i + 500]
             rows = await conn.execute_fetchall(
-                f"{base} AND s.plex_guid IN ({_in(chunk)})", (*NUDITY_GATE_SOURCES, *chunk)
+                f"{base} AND s.plex_guid IN ({_in(chunk)})", (*params, *chunk)
             )
             out.extend(dict(r) for r in rows)
         return out

@@ -56,7 +56,7 @@ async def _scan(nudenet_hits: set[int], siglip_hits: set[int], frames=20, enable
          patch.object(scanner.siglip_detector, "ensure_models_async", AsyncMock(return_value=True)), \
          patch.object(scanner, "THUMBNAILS_DIR", scanner.Path(db.get_db_path()).parent / "thumbs"):
         await scanner.scan_video("g", config)
-    return await db.get_segments_for_guid("g"), seen
+    return await db.get_segments_for_guid("g", include_false_positives=True), seen
 
 
 async def test_siglip_never_sees_frames_nudenet_flagged(tmp_path):
@@ -64,8 +64,9 @@ async def test_siglip_never_sees_frames_nudenet_flagged(tmp_path):
 
     _, seen = await _scan(nudenet_hits={3, 4}, siglip_hits=set())
 
-    assert 3 not in seen and 4 not in seen
-    assert len(seen) == 18
+    # The coarse pass skips both; the segment's peak frame (3) gets one SigLIP vote for the agreement rule.
+    assert seen.count(3) == 1 and 4 not in seen
+    assert len(seen) == 19
 
 
 async def test_two_consecutive_siglip_frames_make_a_medium_siglip_segment(tmp_path):

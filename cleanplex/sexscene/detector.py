@@ -227,6 +227,10 @@ async def run_title(
     for path in set(unused) - keep:
         Path(path).unlink(missing_ok=True)
     await db.record_sexscene_run(result.version_id, result.plex_guid, len(result.segments), t.get("total_s", 0))
+    # Its scenes are a vote in the agreement rule, and its own segments act only where a nudity detector
+    # agrees: re-derive the gate now that they exist.
+    from .. import nudity_gate
+    await nudity_gate.evaluate_titles([result.plex_guid])
     events.publish("segments_changed", guid=result.plex_guid)
     return result
 

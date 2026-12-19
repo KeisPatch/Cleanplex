@@ -48,7 +48,7 @@ PROGRESS_EVENT_INTERVAL_S = 2.0
 # redoing (thresholds, prompts, severity, thumbnails and bounds), so "rescan outdated titles"
 # can find what an older scanner finished (#138). 1: per-label thresholds, credits skip, SigLIP
 # credit prompts. 2: severity from labels. 3: dense re-sample of flagged windows. 5: SigLIP bra check on NudeNet exposed-breast hits.
-SCAN_VERSION = 5
+SCAN_VERSION = 6
 
 # Detection models are cached per thread (threading.local), so the number of
 # threads running inference is the number of model copies held in memory. A pool
@@ -659,6 +659,56 @@ async def _ensure_640m_model_async() -> str:
 
 _logged_classify_errors: set[str] = set()
 
+# Agreement rule (nudity_gate.agrees). A NudeNet score in [WEAK_THRESHOLD, threshold) is a weak frame: a
+# run of WEAK_MIN_RUN of them makes a segment the gate holds unless another check agrees (High Life,
+# 2026-12-18: nudity at 1:01 scored 0.32-0.53 and was missed). Next to a confirmed hit, a frame at
+# EDGE_THRESHOLD or more extends the scene, so its start and end are found (a breast from 1:12:15 was
+# caught only from 1:12:20 at 0.6). PERSIST_COARSE / PERSIST_DENSE frames mean the scene lasted.
+WEAK_THRESHOLD = 0.35
+WEAK_MIN_RUN = 2
+EDGE_THRESHOLD = 0.40
+PERSIST_COARSE = 2
+PERSIST_DENSE = 3
+# Frames darker than this mean grey level are contrast-boosted before NudeNet (CLAHE on lightness):
+# dim, wide shots of skin scored far below the threshold.
+DARK_LUMA = 60
+_best_label = threading.local()
+
+
+def _boost_if_dark(jpeg_bytes: bytes) -> bytes:
+    """The frame, contrast-boosted when its mean grey level is under DARK_LUMA; unchanged otherwise or on any error."""
+    try:
+        import cv2
+        import numpy as np
+
+        img = cv2.imdecode(np.frombuffer(jpeg_bytes, np.uint8), cv2.IMREAD_COLOR)
+        if img is None or float(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).mean()) >= DARK_LUMA:
+            return jpeg_bytes
+        lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+        lab[:, :, 0] = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(lab[:, :, 0])
+        ok, out = cv2.imencode(".jpg", cv2.cvtColor(lab, cv2.COLOR_LAB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 90])
+        return out.tobytes() if ok else jpeg_bytes
+    except Exception:
+        return jpeg_bytes
+
+
+def _classify_frame_weak(
+    jpeg_bytes: bytes,
+    threshold: float,
+    enabled_labels: set[str],
+    model_name: str,
+    model_path: str,
+    label_thresholds: dict[str, float] | None = None,
+) -> tuple[bool, float, list[str], str]:
+    """_classify_frame plus the best enabled label when nothing passed ('' if none), for weak frames.
+
+    Runs where the model runs (the model process), since the label is left there by _classify_frame.
+    """
+    _best_label.value = ""
+    is_nude, score, labels = _classify_frame(jpeg_bytes, threshold, enabled_labels, model_name, model_path,
+                                             label_thresholds)
+    return is_nude, score, labels, ("" if is_nude else getattr(_best_label, "value", ""))
+
 
 def _classify_frame(
     jpeg_bytes: bytes,
@@ -682,7 +732,7 @@ def _classify_frame(
 
         # NudeNet works on file paths; write to a temp file
         with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as f:
-            f.write(jpeg_bytes)
+            f.write(_boost_if_dark(jpeg_bytes))
             tmp_path = f.name
 
         try:
@@ -694,6 +744,7 @@ def _classify_frame(
             return False, 0.0, []
 
         best_any = 0.0
+        best_any_label = ""
         best_passing = 0.0
         detected = []
 
@@ -702,7 +753,8 @@ def _classify_frame(
             score = det.get("score", 0.0)
             if label not in enabled_labels:
                 continue
-            best_any = max(best_any, score)
+            if score > best_any:
+                best_any, best_any_label = score, label
             if score < overrides.get(label, threshold):
                 continue
             if label not in detected:
@@ -711,6 +763,7 @@ def _classify_frame(
 
         if detected:
             return True, best_passing, detected
+        _best_label.value = best_any_label
         return False, best_any, []
     except Exception as exc:
         # The first occurrence of each distinct error is a warning: a failure that
@@ -861,6 +914,9 @@ def make_judge(config, nudenet_model: str, nudenet_model_path: str, siglip_on: b
                credits_start_ms: int | None = None):
     """Return judge(jpeg, at_ms, use_siglip=True) -> (is_nude, siglip_hit, score, labels).
 
+    A weak frame (NudeNet below the threshold but at WEAK_THRESHOLD or more, SigLIP not hitting) comes
+    back as (False, False, score, [its best label]); any other miss has no labels.
+
     SigLIP only looks at frames NudeNet passed over: its job is the scenes NudeNet misses, not a
     second opinion on its hits, and it is skipped from credits_start_ms on. asyncio runs the
     inference on the pool, so ffmpeg's pipe keeps filling while a frame is being scored.
@@ -869,10 +925,11 @@ def make_judge(config, nudenet_model: str, nudenet_model_path: str, siglip_on: b
     threshold = config.confidence_threshold
 
     async def judge(jpeg: bytes, at_ms: int, use_siglip: bool = True) -> tuple[bool, bool, float, list[str]]:
-        is_nude, score, labels = await _infer(
-            _classify_frame, jpeg, threshold, enabled_labels, nudenet_model, nudenet_model_path,
+        is_nude, score, labels, weak_label = await _infer(
+            _classify_frame_weak, jpeg, threshold, enabled_labels, nudenet_model, nudenet_model_path,
             config.label_thresholds,
         )
+        nudenet_score = score
         siglip_hit = False
         in_credits = credits_start_ms is not None and at_ms >= credits_start_ms
         if not is_nude and use_siglip and siglip_on and not in_credits:
@@ -882,6 +939,8 @@ def make_judge(config, nudenet_model: str, nudenet_model_path: str, siglip_on: b
                 # Ranked below any NudeNet score so a NudeNet frame always wins the thumbnail
                 # and labels of a mixed cluster.
                 score, labels = siglip_score - 1.0, [siglip_label]
+        if not is_nude and not siglip_hit:
+            labels = [weak_label] if weak_label and nudenet_score >= WEAK_THRESHOLD else []
         return is_nude, siglip_hit, score, labels
 
     return judge
@@ -1038,7 +1097,13 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
         cluster_detected_labels: list[str] = []
         cluster_nudenet_hits = 0
         cluster_max_siglip_run = 0
+        cluster_dense_nudenet = 0  # NudeNet hits the dense re-sampling found, for the persistence check
         siglip_run = 0  # consecutive SigLIP-only hit frames ending at the current frame
+        # A run of weak frames away from any hit (see WEAK_THRESHOLD): its own candidate segment.
+        weak_start_ms: int | None = None
+        weak_prev_ms = 0
+        weak_count = 0
+        weak_best = (0.0, b"", 0, "")  # score, jpeg, at_ms, label
 
         enabled_labels = set(config.scan_labels) if config.scan_labels else set()
         nudenet_model, nudenet_model_path, custom_model, siglip_on = await prepare_detectors(config, title)
@@ -1068,6 +1133,10 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
         hardware = bool(getattr(config, "hw_decode", True))
         refine_step_ms = max(0, int(getattr(config, "refine_step_ms", 500)))
         refine_context_ms = max(0, int(getattr(config, "refine_context_ms", 15000)))
+        # Hits closer than the scene search are one scene: the search around the first would reach the
+        # next anyway, scanning the same frames twice and storing overlapping segments. The end padding
+        # stays gap_ms.
+        merge_gap_ms = max(gap_ms, refine_context_ms) if refine_step_ms > 0 else gap_ms
 
         _judge = make_judge(config, nudenet_model, nudenet_model_path, siglip_on, credits_start_ms)
 
@@ -1088,6 +1157,7 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
             """
             nonlocal cluster_start_ms, cluster_prev_ms, cluster_best_jpeg, cluster_best_score
             nonlocal cluster_detected_labels, cluster_best_ms, cluster_nudenet_hits, cluster_hit_count
+            nonlocal cluster_dense_nudenet
             if part_file_now is None or cluster_start_ms is None:
                 return source
             part_end = part_offset_now + part_duration_now
@@ -1096,7 +1166,12 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
             use_siglip = source == "siglip"
 
             async def judge(jpeg: bytes, at_ms: int) -> tuple[bool, bool, float, list[str]]:
-                return await _judge(jpeg, at_ms, use_siglip)
+                is_nude, siglip_hit, score, labels = await _judge(jpeg, at_ms, use_siglip)
+                if not use_siglip and not is_nude and labels and score >= EDGE_THRESHOLD:
+                    # Next to a confirmed hit a weaker frame still shows where the scene runs: it moves
+                    # the bounds only, ranked below every real hit, and is not counted as a NudeNet hit.
+                    return False, True, score - 1.0, labels
+                return is_nude, siglip_hit, score, labels
 
             hits = await dense_hits(
                 part_file=part_file_now, part_offset_ms=part_offset_now, part_end_ms=part_end,
@@ -1116,6 +1191,8 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
                     source = "scanner"
                 else:
                     hits = [h for h in hits if not h[1]]
+            if source == "scanner":
+                cluster_dense_nudenet = sum(1 for h in hits if h[1])
             for at_ms, is_nude, score, labels, jpeg in sorted(hits, key=lambda h: h[0]):
                 if score > cluster_best_score:
                     cluster_best_jpeg, cluster_best_score = jpeg, score
@@ -1142,10 +1219,54 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
                 )
             return drop
 
+        def _save_thumb(jpeg: bytes, start_ms: int) -> str:
+            if not jpeg:
+                return ""
+            # Strip all characters invalid on Windows (colons, asterisks, etc.)
+            # plex_guid values like "imdb://tt123" would otherwise produce "imdb:__tt123"
+            # which raises [Errno 22] on Windows when used as a filename.
+            safe_guid = re.sub(r"[^\w\-]", "_", plex_guid)
+            name = f"{safe_guid}_v{vid}_{start_ms}.jpg" if vid is not None else f"{safe_guid}_{start_ms}.jpg"
+            full = THUMBNAILS_DIR / name
+            full.write_bytes(jpeg)
+            return str(full)
+
+        async def _siglip_agrees(jpeg: bytes) -> bool:
+            """SigLIP's vote on a segment's peak frame (EVIDENCE_SIGLIP): its score passes the threshold."""
+            if not siglip_on or not jpeg:
+                return False
+            score, label = await _infer(siglip_detector.score_frame, jpeg, enabled_labels)
+            return score >= config.siglip_threshold_for(label)
+
+        def _gate_start(source: str, confidence: float, evidence: int) -> int:
+            """The state a new segment starts in: held (gate state 6) unless the agreement rule lets it act now.
+            The gate re-derives it after the scan and after the scene detector runs."""
+            from . import nudity_gate
+            row = {"source": source, "confidence": confidence, "evidence": evidence, "other_vote": 0}
+            return 0 if nudity_gate.agrees(row) else db.FP_UNCORROBORATED
+
+        async def _flush_weak() -> None:
+            nonlocal weak_start_ms, weak_prev_ms, weak_count, weak_best, segments_inserted
+            if weak_start_ms is not None and weak_count >= WEAK_MIN_RUN and weak_best[3]:
+                score, jpeg, at_ms, label = weak_best
+                evidence = (db.EVIDENCE_PERSIST if weak_count >= WEAK_MIN_RUN + 1 else 0) | (
+                    db.EVIDENCE_SIGLIP if await _siglip_agrees(jpeg) else 0)
+                await db.insert_segment(
+                    plex_guid=plex_guid, title=title, start_ms=weak_start_ms, end_ms=weak_prev_ms + gap_ms,
+                    confidence=score, thumbnail_path=_save_thumb(jpeg, weak_start_ms), labels=label,
+                    severity=severity_for_labels(label), source="scanner", detector=nudenet_detector,
+                    thumbnail_ms=at_ms, false_positive=_gate_start("scanner", score, evidence),
+                    version_id=vid, corroborated=0, evidence=evidence,
+                    detector_note=f"weak: {weak_count} NudeNet frames between {WEAK_THRESHOLD} and the threshold",
+                )
+                segments_inserted += 1
+                events.publish("segments_changed", guid=plex_guid)
+            weak_start_ms, weak_prev_ms, weak_count, weak_best = None, 0, 0, (0.0, b"", 0, "")
+
         async def _flush_cluster() -> None:
             nonlocal cluster_start_ms, cluster_prev_ms, cluster_hit_count
             nonlocal cluster_best_jpeg, cluster_best_score, cluster_detected_labels, segments_inserted
-            nonlocal cluster_nudenet_hits, cluster_max_siglip_run, cluster_best_ms
+            nonlocal cluster_nudenet_hits, cluster_max_siglip_run, cluster_best_ms, cluster_dense_nudenet
 
             if cluster_start_ms is None:
                 return
@@ -1160,20 +1281,7 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
                 rejected = await _rejected_by_verifier(source)
             if source:
                 end_ms = cluster_prev_ms + gap_ms
-                thumb_path = ""
-                if cluster_best_jpeg:
-                    # Strip all characters invalid on Windows (colons, asterisks, etc.)
-                    # plex_guid values like "imdb://tt123" would otherwise produce "imdb:__tt123"
-                    # which raises [Errno 22] on Windows when used as a filename.
-                    safe_guid = re.sub(r"[^\w\-]", "_", plex_guid)
-                    thumb_filename = (
-                        f"{safe_guid}_v{vid}_{cluster_start_ms}.jpg"
-                        if vid is not None
-                        else f"{safe_guid}_{cluster_start_ms}.jpg"
-                    )
-                    thumb_full = THUMBNAILS_DIR / thumb_filename
-                    thumb_full.write_bytes(cluster_best_jpeg)
-                    thumb_path = str(thumb_full)
+                thumb_path = _save_thumb(cluster_best_jpeg, cluster_start_ms)
 
                 # Bra check: NudeNet calls a bra FEMALE_BREAST_EXPOSED often enough to matter. With
                 # SigLIP available, ask it only "bare or covered?" on the cluster's peak frame (the
@@ -1188,13 +1296,22 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
                         detector_note = (f"bra check: NudeNet said FEMALE_BREAST_EXPOSED; SigLIP bare "
                                          f"{bra_scores[0]:.2f}, covered {bra_scores[1]:.2f}")
                 labels_str = ",".join(cluster_detected_labels)
+                # The agreement rule's evidence. A SigLIP segment's own detector is not a second vote.
+                if source == "scanner":
+                    persisted = (cluster_nudenet_hits >= PERSIST_COARSE
+                                 or cluster_dense_nudenet >= PERSIST_DENSE)
+                    siglip_vote = not detector_note and await _siglip_agrees(cluster_best_jpeg)
+                else:
+                    persisted, siglip_vote = cluster_max_siglip_run >= siglip_min_hits + 1, False
+                evidence = (db.EVIDENCE_PERSIST if persisted else 0) | (db.EVIDENCE_SIGLIP if siglip_vote else 0)
+                confidence = cluster_best_score if source == "scanner" else cluster_best_score + 1.0
                 seg_id = await db.insert_segment(
                     plex_guid=plex_guid,
                     title=title,
                     start_ms=cluster_start_ms,
                     end_ms=end_ms,
                     # Undo the -1 ranking offset applied to SigLIP scores below.
-                    confidence=cluster_best_score if source == "scanner" else cluster_best_score + 1.0,
+                    confidence=confidence,
                     thumbnail_path=thumb_path,
                     labels=labels_str,
                     # Severity follows what was detected, so a viewer's level decides
@@ -1204,12 +1321,13 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
                     source=source,
                     detector=nudenet_detector if source == "scanner" else siglip_detector.DETECTOR_ID,
                     thumbnail_ms=cluster_best_ms,
-                    false_positive=db.FP_VERIFIER if rejected else 0,
+                    false_positive=db.FP_VERIFIER if rejected else _gate_start(source, confidence, evidence),
                     version_id=vid,
                     # Both detectors saw it: NudeNet on some frames, SigLIP (which only looks at
                     # frames NudeNet passed over) on others. The nudity gate's PG-13 rule reads this.
                     corroborated=int(cluster_nudenet_hits > 0 and cluster_max_siglip_run > 0),
                     detector_note=detector_note,
+                    evidence=evidence,
                 )
                 if detector_note:
                     logger.info("Bra check: segment %d of %s FEMALE_BREAST_EXPOSED -> FEMALE_BREAST_COVERED "
@@ -1228,6 +1346,7 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
             cluster_detected_labels = []
             cluster_nudenet_hits = 0
             cluster_max_siglip_run = 0
+            cluster_dense_nudenet = 0
 
         # Scan each part in sequence. For multi-part movies (CD1/CD2) all parts
         # share the same plex_guid; frames are assigned absolute timestamps by
@@ -1287,10 +1406,15 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
                         is_nude, siglip_hit, score, detected_labels = await _judge(jpeg, offset_ms)
                         siglip_run = siglip_run + 1 if siglip_hit else 0
 
+                        is_weak = not is_nude and not siglip_hit and bool(detected_labels)
+
                         if is_nude or siglip_hit:
-                            if cluster_start_ms is not None and offset_ms - cluster_prev_ms > gap_ms:
+                            if cluster_start_ms is not None and offset_ms - cluster_prev_ms > merge_gap_ms:
                                 # Previous segment is complete; persist it immediately.
                                 await _flush_cluster()
+                            weak_joins = weak_start_ms is not None and offset_ms - weak_prev_ms <= merge_gap_ms
+                            if cluster_start_ms is None and weak_start_ms is not None and not weak_joins:
+                                await _flush_weak()
                             if cluster_start_ms is None:
                                 cluster_start_ms = offset_ms
                                 cluster_hit_count = 0
@@ -1308,10 +1432,29 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
                                 for label in detected_labels:
                                     if label not in cluster_detected_labels:
                                         cluster_detected_labels.append(label)
+                            if weak_joins:
+                                # The weak frames just before this hit are the start of the same scene.
+                                cluster_start_ms = min(cluster_start_ms, weak_start_ms)
+                                weak_start_ms, weak_prev_ms, weak_count, weak_best = None, 0, 0, (0.0, b"", 0, "")
                             cluster_prev_ms = offset_ms
                             cluster_hit_count += 1
                             cluster_nudenet_hits += int(is_nude)
                             cluster_max_siglip_run = max(cluster_max_siglip_run, siglip_run)
+                        elif is_weak and not (cluster_start_ms is not None
+                                              and offset_ms - cluster_prev_ms <= merge_gap_ms):
+                            # Near an open cluster the dense search finds the scene's edges; away from
+                            # one, weak frames build their own candidate.
+                            if weak_start_ms is not None and offset_ms - weak_prev_ms > step_ms:
+                                await _flush_weak()  # a run is consecutive coarse frames
+                            if weak_start_ms is None:
+                                weak_start_ms = offset_ms
+                            weak_prev_ms = offset_ms
+                            weak_count += 1
+                            if score > weak_best[0]:
+                                weak_best = (score, jpeg, offset_ms, detected_labels[0])
+                        elif weak_start_ms is not None and offset_ms - weak_prev_ms > merge_gap_ms:
+                            # Held until a hit can no longer join it as the start of its scene.
+                            await _flush_weak()
 
                     progress = (idx + 1) / total_steps
                     if idx % 30 == 0:  # Update DB every ~2.5 min of video at 5 s steps
@@ -1324,6 +1467,7 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
             # Flush any open cluster before the next part starts; the time gap
             # between parts would prevent natural flushing via the gap_ms check.
             await _flush_cluster()
+            await _flush_weak()
             part_time_offset_ms += part_duration_ms
 
         await db.update_scan_job_status(plex_guid, "done", progress=1.0, scan_version=SCAN_VERSION, version_id=vid)
@@ -1331,10 +1475,11 @@ async def scan_video(plex_guid: str, config, version_id: int | None = None) -> N
         # The scan above cleared the version's segments, subtitle ones included, so it always runs.
         subtitle_scanner.schedule_scan(plex_guid, title, file_path, vid)
         from . import nudity_gate
-        await nudity_gate.evaluate_titles([plex_guid])  # PG-13 corroboration and parents guide
-        if first_scan:
-            from .sexscene import detector as sexscene_detector
-            sexscene_detector.schedule(plex_guid, vid)  # no-op unless SEXSCENE_DETECTOR=1
+        await nudity_gate.evaluate_titles([plex_guid])  # agreement rule, PG-13 corroboration, parents guide
+        # Every scan, not only a title's first: its vote is one of the agreement rule's checks, and a
+        # rescan without it would hold back scenes it confirmed. No-op unless SEXSCENE_DETECTOR=1.
+        from .sexscene import detector as sexscene_detector
+        sexscene_detector.schedule(plex_guid, vid)
         if len(all_parts) == 1:
             # Hayaa names a file by its content key, which only the file can produce: compute it
             # now so the scan can still be shared if the file is deleted before a sync (#228, #233).
