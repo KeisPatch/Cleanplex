@@ -358,7 +358,7 @@ line matched, so the viewer's level for the *language* category decides what is 
 
 | Severity | Muted at level | Bundled entries |
 |---|---|---|
-| high | 1, 2, 3, 4 | fuck, motherfucker, shit, bullshit, cunt |
+| high | 1, 2, 3, 4 | fuck, shit and their compounds (motherfucker, bullshit, ...) |
 | medium | 2, 3, 4 | the other crude words and slurs, crap, and taking the Lord's name in vain ("goddamn", "god damn", "oh my god", "jesus christ", "for christ's sake", "christ almighty", "jesus h christ") |
 | low | 3, 4 | damn, hell |
 | minimal | 4 | sucks, freaking, frickin, idiot, stupid, shut up, dang, heck, darn, gosh |

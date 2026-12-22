@@ -658,3 +658,18 @@ def test_severity_of_a_suffixed_word_comes_from_its_entry():
     assert ss.severity_of("damned", ss.DEFAULT_WORDLIST) == "low"
     assert ss.severity_of("jesus christ", ss.DEFAULT_WORDLIST) == "medium"
     assert ss.severity_of("whatever", {}) == "high"
+
+
+@pytest.mark.parametrize("word", ["fuck", "Fucking", "fuckin'", "motherfucking", "motherfuckers", "fuckhead", "shit",
+                                  "shitty", "shitting", "bullshitting", "bullshitter", "horseshit", "shitheads"])
+def test_the_lightest_level_mutes_the_two_strongest_words_and_their_derivatives(word):
+    hit = ss.build_pattern(ss.DEFAULT_WORDLIST).search(f"You {word} thing")
+    assert hit and hit.group(0).lower() == word.lower().rstrip("'")
+    assert ss.severity_of(hit.group(0), ss.DEFAULT_WORDLIST) == "high"
+
+
+def test_no_other_word_is_muted_at_the_lightest_level():
+    high = {w for w, sev in ss.DEFAULT_WORDLIST.items() if sev == "high"}
+    assert all("fuck" in w or "shit" in w for w in high)
+    assert ss.severity_of("stupid", ss.DEFAULT_WORDLIST) == "minimal"
+    assert ss.severity_of("cunt", ss.DEFAULT_WORDLIST) == "medium"

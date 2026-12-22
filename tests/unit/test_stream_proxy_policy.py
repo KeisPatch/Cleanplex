@@ -226,8 +226,8 @@ async def test_a_shared_viewer_who_turned_everything_off_is_left_alone():
         await db.upsert_user_category_pref("kei", category, 0)
     users = PlexTvUsers(transport=_plex_tv([]), shared=SharedServerUsers(transport=_plex_tv([])))
     policy = Policy(ranges_for=eligible_ranges(), resolve_user=users)
-    assert not (await decide(policy, "42", "tv", "", "srv-tok")).inject
-    assert (await decide(policy, "42", "tv", "", "stranger")).inject  # still strict for an unknown viewer
+    assert not (await decide(policy, "7", "tv", "", "srv-tok")).inject
+    assert (await decide(policy, "7", "tv", "", "stranger")).inject  # still strict for an unknown viewer
     await users.aclose()
 
 

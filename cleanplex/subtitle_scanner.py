@@ -56,10 +56,17 @@ STATUS_AWAITING = "awaiting_subtitles"
 # medium 2, low 3, minimal 4 only). "God", "Jesus", "Christ" and "Lord" are never listed
 # alone: only exclamations are, so prayer and scripture are not muted.
 DEFAULT_WORDLIST: dict[str, str] = {
-    **dict.fromkeys(["fuck", "motherfucker", "shit", "bullshit", "cunt"], "high"),
+    # High is what the lightest level mutes: these two words and their compounds, nothing else.
+    **dict.fromkeys([
+        "fuck", "motherfuck", "motherfucker", "clusterfuck", "mindfuck", "fuckface", "fuckhead", "fuckup",
+        "fuckwit", "fuckboy", "fuckable", "unfuck", "unfucking", "fuckin",
+        "shit", "bullshit", "bullshitter", "horseshit", "dipshit", "apeshit", "batshit", "chickenshit",
+        "dogshit", "jackshit", "shithead", "shithole", "shitbag", "shitface", "shitfaced", "shitload",
+        "shitshow", "shitstorm", "shitless", "shittiest", "shittier",
+    ], "high"),
     **dict.fromkeys([
         "arse", "arsehole", "ass", "asshole", "bastard", "bitch", "bollocks", "cock",
-        "crap", "dick", "dickhead", "dyke", "fag", "faggot", "jackass", "jerkoff", "nigga",
+        "crap", "cunt", "dick", "dickhead", "dyke", "fag", "faggot", "jackass", "jerkoff", "nigga",
         "nigger", "piss", "prick", "pussy", "retard", "slut", "twat", "wanker", "whore",
         "goddamn", "god damn", "oh my god", "jesus christ", "for christ's sake",
         "christ almighty", "jesus h christ",
