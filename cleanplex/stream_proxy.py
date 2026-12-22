@@ -33,6 +33,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qsl
+from xml.etree import ElementTree
 
 import httpx
 from fastapi import FastAPI, Request, Response, WebSocket
@@ -867,13 +868,67 @@ async def db_filter_enabled(username: str) -> bool:
     return record is None or bool(record["enabled"])
 
 
+class SharedServerUsers:
+    """The accounts this server is shared with, by the token each one's apps use on it.
+
+    An app watching a server shared with it sends a token made for that server, which plex.tv's
+    account lookup answers with 401. Only the owner's list of shares says whose it is. Without it
+    every shared viewer was unknown, so their own filter settings were ignored.
+    """
+
+    TTL_S = 3600
+    MIN_REFRESH_S = 60  # an unknown token (a share made just now) refreshes the list at most this often
+
+    def __init__(self, transport: httpx.AsyncBaseTransport | None = None):
+        self._transport = transport
+        self._names: dict[str, str] = {}
+        self._loaded = float("-inf")
+        self._lock = asyncio.Lock()
+
+    async def __call__(self, token: str) -> str | None:
+        async with self._lock:
+            age = time.monotonic() - self._loaded
+            if age > self.TTL_S or (token not in self._names and age > self.MIN_REFRESH_S):
+                self._loaded = time.monotonic()  # set first: a failure waits for the next refresh too
+                try:
+                    self._names = await self._fetch() or self._names
+                except (httpx.HTTPError, ElementTree.ParseError, ValueError, KeyError) as exc:
+                    # The type only: the message can hold the request's address.
+                    logger.warning("Could not read the accounts this server is shared with: %s", type(exc).__name__)
+            return self._names.get(token)
+
+    async def _fetch(self) -> dict[str, str]:
+        from . import database as db
+
+        plex_url = (await db.get_setting("plex_url", "")).rstrip("/")
+        owner_token = await db.get_setting("plex_token", "")
+        if not plex_url or not owner_token:
+            return {}
+        async with httpx.AsyncClient(transport=self._transport, timeout=5) as client:
+            identity = await client.get(f"{plex_url}/identity", headers={"Accept": "application/json"})
+            identity.raise_for_status()
+            machine_id = identity.json()["MediaContainer"]["machineIdentifier"]
+            shares = await client.get(f"https://plex.tv/api/servers/{machine_id}/shared_servers",
+                                      headers={"X-Plex-Token": owner_token,
+                                               "X-Plex-Client-Identifier": "cleanplex-stream-proxy"})
+            shares.raise_for_status()
+        names: dict[str, str] = {}
+        for share in ElementTree.fromstring(shares.content).iter("SharedServer"):
+            name = share.get("username") or share.get("name")
+            if share.get("accessToken") and name:
+                names[share.get("accessToken")] = name
+        return names
+
+
 class PlexTvUsers:
     """Resolve a Plex token to the account name Cleanplex keys its user settings by."""
 
     TTL_S = 600  # a token's owner does not change; this only bounds a revoked token's lifetime
     FAIL_TTL_S = 60  # a failed lookup is not retried on every request (plex.tv slow or down)
 
-    def __init__(self, transport: httpx.AsyncBaseTransport | None = None):
+    def __init__(self, transport: httpx.AsyncBaseTransport | None = None,
+                 shared: Callable[[str], Awaitable[str | None]] | None = None):
+        self._shared = shared  # asked about a token plex.tv does not know
         # Short timeout: playback start waits on this, and an unknown viewer is treated as filtered.
         self._client = httpx.AsyncClient(base_url="https://plex.tv", transport=transport, timeout=3)
         self._cache: dict[str, tuple[float, str | None]] = {}
@@ -890,6 +945,10 @@ class PlexTvUsers:
             resp.raise_for_status()
             data = resp.json()
         except (httpx.HTTPError, ValueError) as exc:
+            name = await self._shared(token) if self._shared else None
+            if name:
+                self._cache[token] = (time.monotonic() + self.TTL_S, name)
+                return name
             logger.warning("Could not identify the Plex user for a token: %s", exc)
             self._cache[token] = (time.monotonic() + self.FAIL_TTL_S, None)
             return None
@@ -931,7 +990,7 @@ def db_policy(
     browsers accept no remote commands, so "live skipping reaches this client" is not a safe
     reason to leave a stream alone. ignore_client=False restores that check.
     """
-    users = PlexTvUsers()
+    users = PlexTvUsers(shared=SharedServerUsers())
     provider = eligible_ranges(pre_ms, post_ms)
     return Policy(
         ranges_for=provider,
@@ -1209,6 +1268,12 @@ def create_proxy_app(
             placed = await _exact_windows(sess, index, src)
             if placed is not None:
                 windows = placed
+            if placed is not None and not placed:
+                # The playlist's nominal windows are cautious, so a segment next to the word is sent
+                # here too. Measured, the word is not in this one: there is nothing to silence.
+                logger.info("Segment %d of session %s holds no muted word; serving it unchanged", index, session_id)
+                return FileResponse(src, media_type="video/mp2t",
+                                    background=BackgroundTask(shutil.rmtree, workdir, ignore_errors=True))
             await stream_mute.mute_segment(src, dst, windows, from_audio=placed is not None)
         except Exception as exc:
             size = src.stat().st_size if src.exists() else 0

@@ -9,7 +9,7 @@ from cleanplex import database as db
 from cleanplex import watcher
 from cleanplex.plex_client import ActiveSession
 from cleanplex.stream_proxy import (
-    PlexTvUsers, Policy, db_filter_enabled, decide, eligible_ranges, is_lan_address,
+    PlexTvUsers, Policy, SharedServerUsers, db_filter_enabled, decide, eligible_ranges, is_lan_address,
     lan_client_controllable,
 )
 
@@ -185,6 +185,66 @@ async def test_a_failed_lookup_is_cached_briefly_then_retried():
     users._cache["tok"] = (0.0, None)  # window over
     assert await users("tok") == "late"
     await users.aclose()
+
+
+# ── accounts the server is shared with ──────────────────────────────────────────
+
+def _plex_tv(calls: list, shares='<SharedServer username="kei" accessToken="srv-tok"/>'):
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path == "/identity":
+            return httpx.Response(200, json={"MediaContainer": {"machineIdentifier": "abc"}})
+        if request.url.path == "/api/servers/abc/shared_servers":
+            assert request.headers["x-plex-token"] == "owner"
+            return httpx.Response(200, text=f"<MediaContainer>{shares}</MediaContainer>")
+        return httpx.Response(401)  # plex.tv's account lookup does not know a server's token
+    return httpx.MockTransport(handler)
+
+
+async def _owner_settings():
+    await db.set_setting("plex_url", "http://plex:32400/")
+    await db.set_setting("plex_token", "owner")
+
+
+@pytest.mark.usefixtures("setup_db")
+async def test_a_shared_viewers_server_token_is_resolved_to_their_account():
+    await _owner_settings()
+    calls: list = []
+    users = PlexTvUsers(transport=_plex_tv(calls), shared=SharedServerUsers(transport=_plex_tv(calls)))
+    assert await users("srv-tok") == "kei"
+    before = len(calls)
+    assert await users("srv-tok") == "kei"
+    assert len(calls) == before  # cached
+    await users.aclose()
+
+
+@pytest.mark.usefixtures("setup_db")
+async def test_a_shared_viewer_who_turned_everything_off_is_left_alone():
+    await _owner_settings()
+    await _title()
+    for category in ("nudity", "language", "sex"):
+        await db.upsert_user_category_pref("kei", category, 0)
+    users = PlexTvUsers(transport=_plex_tv([]), shared=SharedServerUsers(transport=_plex_tv([])))
+    policy = Policy(ranges_for=eligible_ranges(), resolve_user=users)
+    assert not (await decide(policy, "42", "tv", "", "srv-tok")).inject
+    assert (await decide(policy, "42", "tv", "", "stranger")).inject  # still strict for an unknown viewer
+    await users.aclose()
+
+
+@pytest.mark.usefixtures("setup_db")
+async def test_unknown_tokens_do_not_refetch_the_shares_every_time():
+    await _owner_settings()
+    calls: list = []
+    shared = SharedServerUsers(transport=_plex_tv(calls))
+    assert await shared("a") is None and await shared("b") is None
+    assert calls.count("/api/servers/abc/shared_servers") == 1
+
+
+@pytest.mark.usefixtures("setup_db")
+async def test_an_unreadable_share_list_leaves_the_viewer_unknown():
+    await _owner_settings()
+    shared = SharedServerUsers(transport=httpx.MockTransport(lambda r: httpx.Response(503)))
+    assert await shared("srv-tok") is None
 
 
 # ── watcher records reachability ────────────────────────────────────────────────

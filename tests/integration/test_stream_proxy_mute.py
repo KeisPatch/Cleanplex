@@ -543,6 +543,23 @@ async def test_a_muted_segment_is_placed_by_its_audio_and_muted_on_the_word():
     assert mute.await_args.kwargs == {"from_audio": True}
 
 
+async def test_a_segment_measured_to_hold_no_muted_word_is_served_unchanged():
+    """The nominal windows also send the segment beside the word here. With no window left ffmpeg got an
+    empty expression, the player a 503, and playback stopped there for good."""
+    segment = b"\x47" * 188 * 10
+    app = await _proxy(FakePlex(segment))
+    with patch.object(sp, "_source_audio", AsyncMock(return_value=("/m/film.mkv", 0))), \
+            patch.object(stream_mute, "locate", AsyncMock(return_value=9.2)), \
+            patch.object(stream_mute, "mute_segment", AsyncMock(side_effect=stream_mute.MuteError("empty"))) as mute:
+        async with app.router.lifespan_context(app):
+            client, _ = await _started(app)
+            resp = await client.get(f"{BASE}/00001-hayaa.ts")
+            await client.aclose()
+
+    assert resp.status_code == 200 and resp.content == segment
+    mute.assert_not_awaited()
+
+
 async def test_without_a_match_the_cautious_nominal_windows_are_kept():
     app = await _proxy(FakePlex(b"\x47" * 188 * 10))
     mute = AsyncMock(side_effect=_write_out)
